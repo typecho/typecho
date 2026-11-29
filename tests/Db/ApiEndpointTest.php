@@ -716,7 +716,6 @@ PHP
         [$status, $html, $location] = self::rawRequest('GET', '/admin/extending.php?panel='
             . urlencode('Api/panel.php'), null, null, null, self::adminCookie());
 
-        file_put_contents(dirname(__DIR__) . '/panel-html.debug', $html);
         $this->assertSame(200, $status);
         $this->assertStringContainsString('生成新令牌', $html);
         $this->assertStringContainsString('posts:write', $html);
@@ -887,8 +886,6 @@ PHP
     {
         [$exit, $stdout, $stderr] = self::runClient(array('status'));
 
-        file_put_contents(dirname(__DIR__) . '/client-85.debug',
-            'exit=' . $exit . ' stderr=' . $stderr . ' stdout=' . substr($stdout, 0, 300));
         $this->assertSame(0, $exit);
         $this->assertSame(Common::VERSION,
             json_decode($stdout, true)['typecho'] ?? null);

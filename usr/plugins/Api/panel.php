@@ -9,14 +9,6 @@ use TypechoPlugin\Api\Plugin;
 
 /** 应用令牌管理面板（admin/extending.php 加载，运行于后台框架内） */
 
-file_put_contents(dirname(__DIR__, 3) . '/tests/Db/panel-debug.log', var_export([
-    'prefix' => \Typecho\Cookie::getPrefix(),
-    'cookie' => $_COOKIE,
-    'hasLogin' => $user->hasLogin(),
-    'uid' => $user->uid ?? null,
-    'rootUrl' => $options->rootUrl,
-], true) . "\n", FILE_APPEND);
-
 $panelUrl = $options->adminUrl . 'extending.php?panel=' . urlencode('Api/panel.php');
 
 /** 处理生成与吊销：在输出任何内容之前完成，便于重定向 */
