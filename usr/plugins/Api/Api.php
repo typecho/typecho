@@ -1,0 +1,532 @@
+<?php
+
+namespace TypechoPlugin\Api;
+
+use Typecho\Common;
+use Typecho\Db;
+use Typecho\Widget\Terminal;
+use Widget\ActionInterface;
+use Widget\Base;
+use Widget\Comments\Edit as CommentsEdit;
+use Widget\Contents\Post\Edit as PostEdit;
+use Widget\Metas\Category\Edit as CategoryEdit;
+use Widget\Metas\Tag\Edit as TagEdit;
+use Widget\Upload;
+use Widget\User;
+
+if (!defined('__TYPECHO_ROOT_DIR__')) {
+    exit;
+}
+
+/**
+ * REST 风格内容管理 API。
+ *
+ * 认证：Authorization: Bearer tpa_{publicId}_{secret}（或 X-Typecho-Token 头），
+ * 校验通过后经 User::simpleLogin() 注入登录态——这是核心专为插件提供的入口。
+ * 权限双重约束：token scope + 所属用户组，两者取交集。
+ * 写操作完全复用既有 Edit Widget（与后台/ XML-RPC 同一条代码路径），
+ * 依赖 sandbox + Terminal 捕获 Widget 内部的 goBack()/redirect 退出。
+ *
+ * @package Api
+ */
+class Api extends Base implements ActionInterface
+{
+    /** method + do 查询参数 → [scope, 用户组]；单端点分发与 XML-RPC 的挂载方式一致 */
+    private const ROUTES = [
+        'GET status'           => ['read', 'subscriber'],
+        'GET posts'            => ['read', 'subscriber'],
+        'GET post'             => ['read', 'subscriber'],
+        'POST post'            => ['posts:write', 'contributor'],
+        'PUT post'             => ['posts:write', 'contributor'],
+        'DELETE post'          => ['posts:write', 'editor'],
+        'GET comments'         => ['read', 'subscriber'],
+        'PUT comment'          => ['comments:moderate', 'editor'],
+        'DELETE comment'       => ['comments:moderate', 'editor'],
+        'GET categories'       => ['read', 'subscriber'],
+        'POST category'        => ['metas:write', 'editor'],
+        'GET tags'             => ['read', 'subscriber'],
+        'POST tag'             => ['metas:write', 'editor'],
+        'POST media'           => ['media:write', 'contributor'],
+    ];
+
+    /** @var array|null 当前令牌行 */
+    private ?array $token = null;
+
+    public function execute()
+    {
+        $authorization = $this->request->getHeader('Authorization') ?? '';
+        $token = $this->request->getHeader('X-Typecho-Token')
+            ?? preg_replace('/^Bearer\s+/i', '', $authorization);
+
+        if (!preg_match('/^tpa_([0-9a-f]{12})_([A-Za-z0-9_-]{40,})$/', (string) $token, $matches)) {
+            $this->fail(401, 'missing or malformed token');
+        }
+
+        $row = $this->db->fetchRow($this->db->select()
+            ->from('table.apptokens')
+            ->where('publicId = ?', $matches[1])
+            ->limit(1));
+
+        if (!$row || !hash_equals($row['tokenHash'], hash('sha256', $matches[2]))) {
+            $this->fail(401, 'invalid token');
+        }
+
+        if (!User::alloc()->simpleLogin((int) $row['uid'], true)) {
+            $this->fail(401, 'token owner no longer exists');
+        }
+
+        $this->token = $row;
+        $this->db->query($this->db->update('table.apptokens')
+            ->rows(['lastUsed' => time()])
+            ->where('publicId = ?', $row['publicId']), Db::WRITE);
+    }
+
+    public function action()
+    {
+        $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+        $do = (string) $this->request->get('do', '');
+        $route = $method . ' ' . $do;
+
+        if (!isset(self::ROUTES[$route])) {
+            $this->fail(404, 'unknown endpoint: ' . $route);
+        }
+
+        [$scope, $group] = self::ROUTES[$route];
+        $this->authorize($scope, $group);
+
+        switch ($route) {
+            case 'GET status':
+                $this->json($this->status());
+                break;
+            case 'GET posts':
+                $this->json($this->posts());
+                break;
+            case 'GET post':
+                $this->json($this->post($this->requestCid()));
+                break;
+            case 'POST post':
+                $this->json($this->writePost(null));
+                break;
+            case 'PUT post':
+                $this->json($this->writePost($this->requestCid()));
+                break;
+            case 'DELETE post':
+                $this->json($this->deletePost($this->requestCid()));
+                break;
+            case 'GET comments':
+                $this->json($this->comments());
+                break;
+            case 'PUT comment':
+                $body = $this->body();
+                $this->json($this->markComment(
+                    (int) ($body['coid'] ?? $this->request->filter('int')->get('coid', 0)),
+                    (string) ($body['status'] ?? $this->request->get('status', ''))
+                ));
+                break;
+            case 'DELETE comment':
+                $this->json($this->deleteComment($this->request->filter('int')->get('coid', 0)));
+                break;
+            case 'GET categories':
+                $this->json($this->metas('category'));
+                break;
+            case 'POST category':
+                $this->json($this->createMeta('category'));
+                break;
+            case 'GET tags':
+                $this->json($this->metas('tag'));
+                break;
+            case 'POST tag':
+                $this->json($this->createMeta('tag'));
+                break;
+            case 'POST media':
+                // upload() 自行输出 JSON 并结束请求
+                Upload::alloc()->upload();
+                break;
+        }
+    }
+
+    private function requestCid(): int
+    {
+        $cid = (int) $this->request->filter('int')->get('cid', 0);
+
+        if ($cid <= 0) {
+            $this->fail(400, 'cid 参数缺失');
+        }
+
+        return $cid;
+    }
+
+    // ---------------------------------------------------------------- auth
+
+    private function authorize(string $scope, string $group)
+    {
+        $scopes = explode(',', $this->token['scope']);
+
+        if (!in_array($scope, $scopes, true)) {
+            $this->fail(403, 'token scope 不足: 需要 ' . $scope);
+        }
+
+        if (!User::alloc()->pass($group, true)) {
+            $this->fail(403, '权限不足');
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private function fail(int $code, string $message)
+    {
+        $this->response->setStatus($code);
+        $this->response->throwJson(['code' => $code, 'message' => $message]);
+    }
+
+    private function json($data)
+    {
+        $this->response->setStatus(200);
+        $this->response->throwJson($data);
+    }
+
+    private function body(): array
+    {
+        $raw = file_get_contents('php://input');
+        return is_string($raw) && '' !== $raw ? (json_decode($raw, true) ?: []) : [];
+    }
+
+    /** 在 sandbox 中运行 Widget 调用，把 goBack()/redirect 抛出的 Terminal 吞掉 */
+    private function sandbox(callable $callback)
+    {
+        \Typecho\Response::getInstance()->beginSandbox();
+
+        try {
+            return $callback();
+        } catch (Terminal $e) {
+            // Widget 内部的重定向/退出在 sandbox 中以 Terminal 呈现，属正常返回
+            return null;
+        } finally {
+            \Typecho\Response::getInstance()->endSandbox();
+        }
+    }
+
+    private function metaMid(string $type, string $name): ?int
+    {
+        $row = $this->db->fetchRow($this->db->select('mid')
+            ->from('table.metas')
+            ->where('type = ? AND name = ?', $type, $name)
+            ->limit(1));
+
+        return $row ? (int) $row['mid'] : null;
+    }
+
+    // ---------------------------------------------------------------- status
+
+    private function status(): array
+    {
+        $count = function (\Typecho\Db\Query $query): int {
+            return (int) $this->db->fetchObject($query->select(['COUNT(*)' => 'count']))->count;
+        };
+
+        return [
+            'typecho' => Common::VERSION,
+            'php' => PHP_VERSION,
+            'posts' => $count($this->db->select()->from('table.contents')
+                ->where('type = ? AND status = ?', 'post', 'publish')),
+            'pages' => $count($this->db->select()->from('table.contents')->where('type = ?', 'page')),
+            'comments' => $count($this->db->select()->from('table.comments')),
+            'commentsWaiting' => $count($this->db->select()->from('table.comments')
+                ->where('status = ?', 'waiting')),
+            'categories' => $count($this->db->select()->from('table.metas')->where('type = ?', 'category')),
+            'tags' => $count($this->db->select()->from('table.metas')->where('type = ?', 'tag')),
+            'user' => User::alloc()->name,
+        ];
+    }
+
+    // ---------------------------------------------------------------- posts
+
+    private function posts(): array
+    {
+        $page = max(1, (int) ($this->body()['page'] ?? $this->request->get('page', 1)));
+        $pageSize = min(100, max(1, (int) ($this->body()['pageSize'] ?? $this->request->get('pageSize', 20))));
+        $status = (string) $this->request->get('status', 'all');
+        $search = trim((string) $this->request->get('search', ''));
+
+        $total = (int) $this->db->fetchObject(
+            $this->postsQuery($status, $search)->select(['COUNT(*)' => 'total'])
+        )->total;
+
+        $rows = $this->db->fetchAll($this->postsQuery($status, $search)
+            ->order('created', Db::SORT_DESC)
+            ->page($page, $pageSize));
+
+        return [
+            'list' => $rows,
+            'page' => $page,
+            'pageSize' => $pageSize,
+            'total' => $total,
+        ];
+    }
+
+    /**
+     * 独立构建列表查询；count 与 rows 必须各自新建 Query，
+     * 因为 Query 的字段方法会修改对象本身而不是返回副本
+     */
+    private function postsQuery(string $status, string $search): \Typecho\Db\Query
+    {
+        $select = $this->db->select('cid', 'title', 'slug', 'created', 'modified',
+            'status', 'type', 'authorId', 'commentsNum')
+            ->from('table.contents')
+            ->where('type = ? OR type = ?', 'post', 'post_draft');
+
+        if ('all' !== $status) {
+            $select->where('status = ?', $status);
+
+            if ('publish' === $status) {
+                $select->where('type = ?', 'post');
+            }
+        }
+
+        if ('' !== $search) {
+            $select->where('title LIKE ?', '%' . $search . '%');
+        }
+
+        return $select;
+    }
+
+    private function post(int $cid): array
+    {
+        $row = $this->db->fetchRow($this->db->select()
+            ->from('table.contents')
+            ->where('cid = ? AND (type = ? OR type = ?)', $cid, 'post', 'post_draft')
+            ->limit(1));
+
+        if (!$row) {
+            $this->fail(404, '文章不存在');
+        }
+
+        return $row;
+    }
+
+    private function writePost(?int $cid): array
+    {
+        $body = $this->body();
+
+        $title = trim((string) ($body['title'] ?? ''));
+        if ('' === $title && null === $cid) {
+            $this->fail(400, 'title 不能为空');
+        }
+
+        $input = [];
+        foreach (['title', 'text', 'visibility', 'password', 'created'] as $field) {
+            if (isset($body[$field])) {
+                $input[$field] = $body[$field];
+            }
+        }
+
+        // tags 与后台/XML-RPC 同构：逗号分隔字符串
+        if (isset($body['tags'])) {
+            $input['tags'] = is_array($body['tags'])
+                ? implode(',', array_map('strval', $body['tags']))
+                : (string) $body['tags'];
+        }
+
+        // slug 缺省时从标题生成，避免 EditTrait::trim(null) 触发弃用告警
+        $slug = isset($body['slug']) ? trim((string) $body['slug']) : '';
+        $input['slug'] = '' !== $slug
+            ? $slug
+            : Common::slugName(Common::strBy($title, 'post-' . time()));
+
+        if (isset($body['markdown'])) {
+            $input['markdown'] = $body['markdown'] ? 1 : 0;
+        }
+
+        // 分类：名称数组；缺省时回退默认分类。
+        // 不能传空数组 —— Request::getArray() 对"存在但为空"的参数会返回 [null]，
+        // setCategories() 的 array_map('trim') 随之触发 trim(null) 弃用告警
+        $input['category'] = [];
+        foreach ((array) ($body['categories'] ?? []) as $category) {
+            $mid = $this->metaMid('category', (string) $category);
+
+            if (null === $mid) {
+                $mid = $this->createMetaMid('category', (string) $category);
+            }
+
+            $input['category'][] = $mid;
+        }
+
+        if (empty($input['category'])) {
+            $input['category'][] = (int) $this->options->defaultCategory;
+        }
+
+        // 状态映射：与 XML-RPC 的 wordpressToTypechoStatus 语义一致
+        $input['do'] = 'save';
+        if (isset($body['status'])) {
+            if ('publish' === $body['status'] || 'waiting' === $body['status']) {
+                $input['do'] = 'publish';
+            } elseif ('private' === $body['status']) {
+                $input['do'] = 'publish';
+                $input['private'] = 1;
+            }
+        }
+
+        if (null !== $cid) {
+            $input['cid'] = $cid;
+        }
+
+        /** @var PostEdit|null $widget */
+        $widget = null;
+        $this->sandbox(function () use (&$widget, $input) {
+            $widget = PostEdit::alloc(null, $input, function (PostEdit $post) {
+                $post->prepare()->writePost();
+            });
+        });
+
+        if (!$widget || !$widget->cid) {
+            $this->fail(500, '文章写入失败');
+        }
+
+        return ['cid' => (int) $widget->cid, 'do' => $input['do']];
+    }
+
+    private function deletePost(int $cid): array
+    {
+        $exists = $this->db->fetchObject($this->db->select('cid')
+            ->from('table.contents')
+            ->where('cid = ? AND (type = ? OR type = ?)', $cid, 'post', 'post_draft'));
+
+        if (!$exists) {
+            $this->fail(404, '文章不存在');
+        }
+
+        $this->sandbox(function () use ($cid) {
+            PostEdit::alloc(null, ['cid' => $cid])->deletePost();
+        });
+
+        $left = $this->db->fetchObject($this->db->select('cid')
+            ->from('table.contents')->where('cid = ?', $cid));
+
+        return ['cid' => $cid, 'deleted' => null === $left];
+    }
+
+    // ---------------------------------------------------------------- comments
+
+    private function comments(): array
+    {
+        $page = max(1, (int) $this->request->get('page', 1));
+        $pageSize = min(100, max(1, (int) $this->request->get('pageSize', 20)));
+        $status = (string) $this->request->get('status', 'all');
+
+        $base = $this->db->select('coid', 'cid', 'author', 'authorId', 'mail',
+            'text', 'created', 'status', 'parent')
+            ->from('table.comments');
+
+        $count = $this->db->select(['COUNT(*)' => 'total'])->from('table.comments');
+
+        if ('all' !== $status) {
+            $base->where('status = ?', $status);
+            $count->where('status = ?', $status);
+        }
+
+        $total = (int) $this->db->fetchObject($count)->total;
+
+        $rows = $this->db->fetchAll($base
+            ->order('created', Db::SORT_DESC)
+            ->page($page, $pageSize));
+
+        return [
+            'list' => $rows,
+            'page' => $page,
+            'pageSize' => $pageSize,
+            'total' => $total,
+        ];
+    }
+
+    private function markComment(int $coid, string $status): array
+    {
+        $edit = CommentsEdit::alloc(null, ['coid' => $coid]);
+        $this->sandbox(function () use ($edit, $status) {
+            $edit->{'approved' === $status ? 'approvedComment'
+                : ('spam' === $status ? 'spamComment' : 'waitingComment')}();
+        });
+
+        $row = $this->db->fetchRow($this->db->select('coid', 'status')
+            ->from('table.comments')->where('coid = ?', $coid));
+
+        if (!$row) {
+            $this->fail(404, '评论不存在');
+        }
+
+        return ['coid' => $coid, 'status' => $row['status']];
+    }
+
+    private function deleteComment(int $coid): array
+    {
+        $edit = CommentsEdit::alloc(null, ['coid' => $coid]);
+        $this->sandbox(function () use ($edit) {
+            $edit->deleteComment();
+        });
+
+        $left = $this->db->fetchObject($this->db->select('coid')
+            ->from('table.comments')->where('coid = ?', $coid));
+
+        return ['coid' => $coid, 'deleted' => null === $left];
+    }
+
+    // ---------------------------------------------------------------- metas
+
+    private function metas(string $type): array
+    {
+        return [
+            'list' => $this->db->fetchAll($this->db->select('mid', 'name', 'slug',
+                'description', 'count')
+                ->from('table.metas')
+                ->where('type = ?', $type)
+                ->order('name')),
+        ];
+    }
+
+    private function createMeta(string $type): array
+    {
+        $body = $this->body();
+        $name = trim((string) ($body['name'] ?? ''));
+
+        if ('' === $name) {
+            $this->fail(400, 'name 不能为空');
+        }
+
+        $mid = $this->createMetaMid($type, $name, $body['slug'] ?? null,
+            $body['description'] ?? null, (int) ($body['parent'] ?? 0));
+
+        if ($mid <= 0) {
+            $this->fail(500, ucfirst($type) . ' 创建失败');
+        }
+
+        return ['mid' => $mid, 'name' => $name];
+    }
+
+    /**
+     * 通过既有 Edit Widget 创建一个分类或标签并返回 mid
+     */
+    private function createMetaMid(string $type, string $name,
+        $slug = null, $description = null, int $parent = 0): int
+    {
+        $input = [
+            'name' => $name,
+            'slug' => $slug,
+            'description' => $description,
+            'parent' => $parent,
+        ];
+
+        $widget = null;
+        $this->sandbox(function () use (&$widget, $type, $input) {
+            if ('category' === $type) {
+                $widget = CategoryEdit::alloc(null, $input, function (CategoryEdit $category) {
+                    $category->insertCategory();
+                });
+            } else {
+                $widget = TagEdit::alloc(null, $input, function (TagEdit $tag) {
+                    $tag->insertTag();
+                });
+            }
+        });
+
+        return $widget ? (int) $widget->mid : 0;
+    }
+}

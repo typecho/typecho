@@ -28,8 +28,9 @@ prepros.config
 config.inc.*
 usr/uploads/
 usr/*.db
-usr/plugins/
+usr/plugins/*
 !usr/plugins/HelloWorld
+!usr/plugins/Api
 usr/themes/*
 !usr/themes/default
 !usr/themes/classic-22
