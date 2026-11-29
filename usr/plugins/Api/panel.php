@@ -64,6 +64,8 @@ $tokens = \Typecho\Db::get()->fetchAll(\Typecho\Db::get()->select()
     ->where('uid = ?', $user->uid)
     ->order('created', \Typecho\Db::SORT_DESC));
 
+$rate = Plugin::rateConfig($options);
+
 include 'header.php';
 include 'menu.php';
 ?>
@@ -112,6 +114,9 @@ include 'menu.php';
                             <th><?php _e('权限'); ?></th>
                             <th><?php _e('创建时间'); ?></th>
                             <th><?php _e('最近使用'); ?></th>
+                            <th><?php echo $rate['enabled']
+                                    ? _t('本窗口调用（上限 %d）', $rate['max'])
+                                    : _t('本窗口调用'); ?></th>
                             <th><?php _e('操作'); ?></th>
                         </tr>
                         </thead>
@@ -124,6 +129,8 @@ include 'menu.php';
                             <td><?php echo (new Date($token['created']))->format('Y-m-d H:i'); ?></td>
                             <td><?php echo $token['lastUsed'] > 0
                                     ? (new Date($token['lastUsed']))->format('Y-m-d H:i') : _t('从未使用'); ?></td>
+                            <td><?php echo (int) $token['rateCount'];
+                                echo $rate['enabled'] ? ' / ' . $rate['max'] : ''; ?></td>
                             <td>
                                 <form method="post" action="<?php echo $panelUrl; ?>" style="margin:0">
                                     <input type="hidden" name="_"

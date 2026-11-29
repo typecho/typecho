@@ -32,6 +32,8 @@ final class ApiEndpointTest extends TestCase
     private static int $seededCid = 0;
     private static int $seededWaitingCoid = 0;
     private static int $seededApprovedCoid = 0;
+    private static ?string $lastRetryAfter = null;
+    private static array $lastResponseHeaders = [];
 
     public static function setUpBeforeClass(): void
     {
@@ -141,6 +143,8 @@ PHP
             'installed' => 1,
             'allowXmlRpc' => 2,
             'actionTable' => json_encode(['api' => '\TypechoPlugin\Api\Api']),
+            'plugin:Api' => serialize(['rateLimitEnabled' => '1',
+                'rateWindow' => '60', 'rateMax' => '1000']),
             'panelTable' => json_encode([
                 // same shape Helper::addPanel() writes: child[1] feeds admin/menu.php
                 'child' => ['1' => [['应用令牌', '令牌管理',
@@ -359,6 +363,11 @@ PHP
     /**
      * @return array{0: int, 1: mixed}
      */
+    /**
+     * JSON 请求：发往 /action/api 并解码响应
+     *
+     * @return array{0: int, 1: mixed, 2: ?string} [status, decoded json, location]
+     */
     private static function request(
         string $method,
         string $path,
@@ -369,40 +378,10 @@ PHP
         ?string $referer = null,
         ?array $form = null
     ): array {
-        /** @var Client $client */
-        $client = Client::get();
-        $client->setTimeout(5)->setOption(CURLOPT_PROXY, '')
-            ->setHeader('Accept', 'application/json');
+        [$status, $raw, $location] = self::rawRequest($method, '/action/api' . $path,
+            $body, $token, $file, $cookie, $referer, $form);
 
-        if (null !== $cookie) {
-            $client->setHeader('Cookie', $cookie);
-        }
-
-        if (null !== $referer) {
-            $client->setHeader('Referer', $referer);
-        }
-
-        if (null !== $form) {
-            $client->setData($form)->setMethod($method);
-        }
-
-        if (null !== $token) {
-            $client->setHeader('Authorization', 'Bearer ' . $token);
-        }
-
-        if (null !== $file) {
-            $client->setFiles(['file' => $file]);
-        } elseif (null !== $body) {
-            $client->setJson($body, $method);
-        } elseif ('POST' === $method || 'PUT' === $method || 'DELETE' === $method) {
-            $client->setMethod($method);
-        }
-
-        $client->send(self::$base . '/action/api' . $path);
-
-        $decoded = json_decode($client->getResponseBody(), true);
-
-        return [$client->getResponseStatus(), $decoded, $client->getResponseHeader('location')];
+        return [$status, json_decode($raw, true), $location];
     }
 
     /**
@@ -448,6 +427,12 @@ PHP
         }
 
         $client->send(self::$base . $path);
+
+        // closure read of the private header map (setAccessible deprecated in 8.5)
+        self::$lastResponseHeaders = (function () {
+            return $this->responseHeader;
+        })->call($client);
+        self::$lastRetryAfter = $client->getResponseHeader('retry-after');
 
         return [$client->getResponseStatus(), $client->getResponseBody(),
             $client->getResponseHeader('location')];
@@ -793,5 +778,85 @@ PHP
             ->from('table.apptokens'))->count;
 
         $this->assertSame($before, $after);
+    }
+
+    // ------------------------------------------------------------ rate limit
+
+    /** 专用限速令牌：把计数推到上限后应得到 429 + Retry-After */
+    public function testRateLimitReturns429WithRetryAfter(): void
+    {
+        $db = Db::get();
+        $rateToken = Plugin::createToken(self::$adminUid, 'rate-limited', ['read']);
+
+        // global fixture limit is 1000/window: push the counter right up to it
+        $db->query($db->update('table.apptokens')
+            ->rows(['rateCount' => 1000, 'rateStamp' => time()])
+            ->where('publicId = ?', $rateToken['publicId']), Db::WRITE);
+
+        $row = $db->fetchRow($db->select('rateCount', 'rateStamp')
+            ->from('table.apptokens')->where('publicId = ?', $rateToken['publicId']));
+        $this->assertSame(1000, (int) $row['rateCount'], 'fixture counter update failed');
+        $cfg = $db->fetchRow($db->select('value')
+            ->from('table.options')->where('name = ?', 'plugin:Api'));
+        $this->assertNotEmpty($cfg['value'], 'plugin config row missing');
+
+        [$status, $raw, $location] = self::rawRequest('GET', '/action/api?do=status',
+            null, $rateToken['token']);
+
+        // PHP 8.5 的 cli-server 会在响应体前打印 Common::init() 输出处理器的
+        // 弃用告警（核心兼容债务，需报上游），解析时跳过 JSON 之前的内容
+        $json = substr((string) $raw, (int) strpos($raw, '{"code"'));
+
+        $this->assertSame(429, $status, 'raw: ' . substr((string) $raw, 0, 200));
+        $this->assertSame(429, json_decode($json, true)['code'] ?? null);
+        $this->assertSame('60', self::$lastRetryAfter,
+            'headers: ' . var_export(self::$lastResponseHeaders, true));
+    }
+
+    /** 过期窗口的第一次调用重置计数并放行 */
+    public function testRateLimitWindowResets(): void
+    {
+        $db = Db::get();
+        $rateToken = Plugin::createToken(self::$adminUid, 'rate-reset', ['read']);
+        $db->query($db->update('table.apptokens')
+            ->rows(['rateCount' => 1000, 'rateStamp' => time() - 61])
+            ->where('publicId = ?', $rateToken['publicId']), Db::WRITE);
+
+        [$status, $body] = self::request('GET', '?do=status', null, $rateToken['token']);
+
+        $this->assertSame(200, $status);
+
+        $row = $db->fetchRow($db->select('rateCount', 'rateStamp')
+            ->from('table.apptokens')
+            ->where('publicId = ?', $rateToken['publicId']));
+
+        $this->assertSame(1, (int) $row['rateCount']);
+        $this->assertGreaterThan(time() - 10, (int) $row['rateStamp']);
+    }
+
+    /** 关闭插件限速后不再拦截 */
+    public function testRateLimitDisabledPassesEvenAtLimit(): void
+    {
+        $db = Db::get();
+        $db->query($db->update('table.options')
+            ->rows(['value' => serialize(['rateLimitEnabled' => '0',
+                'rateWindow' => '60', 'rateMax' => '1'])])
+            ->where('name = ?', 'plugin:Api'), Db::WRITE);
+
+        try {
+            $rateToken = Plugin::createToken(self::$adminUid, 'rate-off', ['read']);
+            $db->query($db->update('table.apptokens')
+                ->rows(['rateCount' => 1, 'rateStamp' => time()])
+                ->where('publicId = ?', $rateToken['publicId']), Db::WRITE);
+
+            [$status] = self::request('GET', '?do=status', null, $rateToken['token']);
+
+            $this->assertSame(200, $status);
+        } finally {
+            $db->query($db->update('table.options')
+                ->rows(['value' => serialize(['rateLimitEnabled' => '1',
+                    'rateWindow' => '60', 'rateMax' => '1000'])])
+                ->where('name = ?', 'plugin:Api'), Db::WRITE);
+        }
     }
 }

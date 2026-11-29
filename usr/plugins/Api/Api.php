@@ -71,6 +71,8 @@ class Api extends Base implements ActionInterface
             $this->fail(401, 'invalid token');
         }
 
+        $this->rateLimit($row);
+
         if (!User::alloc()->simpleLogin((int) $row['uid'], true)) {
             $this->fail(401, 'token owner no longer exists');
         }
@@ -79,6 +81,40 @@ class Api extends Base implements ActionInterface
         $this->db->query($this->db->update('table.apptokens')
             ->rows(['lastUsed' => time()])
             ->where('publicId = ?', $row['publicId']), Db::WRITE);
+    }
+
+    /**
+     * 按令牌的固定时间窗口限速（窗口/上限来自插件设置）。
+     * 计数落在 apptokens 行内：窗口过期则重置，超限则丢弃请求并给出 Retry-After。
+     */
+    private function rateLimit(array $token)
+    {
+        $rate = Plugin::rateConfig($this->options);
+
+        if (!$rate['enabled']) {
+            return;
+        }
+
+        $now = time();
+        $stamp = (int) $token['rateStamp'];
+        $count = (int) $token['rateCount'];
+
+        if ($now - $stamp >= $rate['window']) {
+            $this->db->query($this->db->update('table.apptokens')
+                ->rows(['rateCount' => 1, 'rateStamp' => $now])
+                ->where('publicId = ?', $token['publicId']), Db::WRITE);
+            return;
+        }
+
+        if ($count >= $rate['max']) {
+            $retry = max(1, $rate['window'] - ($now - $stamp));
+            $this->response->setHeader('Retry-After', (string) $retry);
+            $this->fail(429, '调用频率超限，请 ' . $retry . ' 秒后重试');
+        }
+
+        $this->db->query($this->db->update('table.apptokens')
+            ->expression('rateCount', 'rateCount + 1')
+            ->where('publicId = ?', $token['publicId']), Db::WRITE);
     }
 
     public function action()

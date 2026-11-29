@@ -4,6 +4,9 @@ namespace TypechoPlugin\Api;
 
 use Typecho\Common;
 use Typecho\Db;
+use Typecho\Widget\Helper\Form;
+use Typecho\Widget\Helper\Form\Element\Number;
+use Typecho\Widget\Helper\Form\Element\Radio;
 use Utils\Helper;
 
 if (!defined('__TYPECHO_ROOT_DIR__')) {
@@ -14,7 +17,7 @@ if (!defined('__TYPECHO_ROOT_DIR__')) {
  * 官方内容管理 API：激活时注册 /action/api 入口并创建应用令牌表。
  * 令牌形如 tpa_{publicId}_{secret}，只存 SHA-256 哈希，可随时吊销，
  * 权限由 scope（read/posts:write/comments:moderate/metas:write/media:write）
- * 与所属用户组共同约束。
+ * 与所属用户组共同约束；每个令牌按固定窗口限速（插件设置可调）。
  *
  * @package Api
  */
@@ -22,6 +25,10 @@ class Plugin
 {
     /** 全部 scope，read 为隐含基础权限 */
     public const SCOPES = ['read', 'posts:write', 'comments:moderate', 'metas:write', 'media:write'];
+
+    /** 限速默认值：每 rateWindow 秒最多 rateMax 次调用 */
+    public const RATE_WINDOW = 60;
+    public const RATE_MAX = 120;
 
     public static function activate()
     {
@@ -35,6 +42,41 @@ class Plugin
     {
         Helper::removeAction('api');
         Helper::removePanel(1, 'Api/panel.php');
+    }
+
+    /**
+     * 插件设置：令牌调用限速
+     *
+     * @param Form $form
+     */
+    public static function config(Form $form)
+    {
+        $enabled = new Radio('rateLimitEnabled', ['1' => _t('开启'), '0' => _t('关闭')],
+            '1', _t('令牌调用限速'));
+        $form->addInput($enabled);
+
+        $window = new Number('rateWindow', null, self::RATE_WINDOW, _t('限速窗口（秒）'));
+        $window->setDescription(_t('每个令牌在该时间窗口内的调用次数受下一项限制'));
+        $form->addInput($window);
+
+        $max = new Number('rateMax', null, self::RATE_MAX, _t('窗口内最大调用次数'));
+        $form->addInput($max);
+    }
+
+    /**
+     * 读取限速配置，缺失或非法时回落默认值
+     *
+     * @return array{enabled: bool, window: int, max: int}
+     */
+    public static function rateConfig(\Widget\Options $options): array
+    {
+        $config = $options->plugin('Api');
+
+        return [
+            'enabled' => null === $config || '0' !== (string) ($config->rateLimitEnabled ?? '1'),
+            'window' => max(1, (int) ($config->rateWindow ?? self::RATE_WINDOW)),
+            'max' => max(1, (int) ($config->rateMax ?? self::RATE_MAX)),
+        ];
     }
 
     /**
@@ -97,6 +139,8 @@ class Plugin
   `scope` VARCHAR(255) NOT NULL DEFAULT \'read\',
   `created` INT NOT NULL DEFAULT 0,
   `lastUsed` INT NOT NULL DEFAULT 0,
+  `rateCount` INT NOT NULL DEFAULT 0,
+  `rateStamp` INT NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
   UNIQUE KEY `publicId` (`publicId`)
 ) DEFAULT CHARSET = %charset%';
@@ -111,7 +155,9 @@ class Plugin
   "tokenHash" VARCHAR(64) NOT NULL,
   "scope" VARCHAR(255) NOT NULL DEFAULT \'read\',
   "created" INT NOT NULL DEFAULT 0,
-  "lastUsed" INT NOT NULL DEFAULT 0
+  "lastUsed" INT NOT NULL DEFAULT 0,
+  "rateCount" INT NOT NULL DEFAULT 0,
+  "rateStamp" INT NOT NULL DEFAULT 0
 )';
                 break;
             default:
@@ -123,7 +169,9 @@ class Plugin
   "tokenHash" VARCHAR(64) NOT NULL,
   "scope" VARCHAR(255) NOT NULL DEFAULT \'read\',
   "created" INTEGER NOT NULL DEFAULT 0,
-  "lastUsed" INTEGER NOT NULL DEFAULT 0
+  "lastUsed" INTEGER NOT NULL DEFAULT 0,
+  "rateCount" INTEGER NOT NULL DEFAULT 0,
+  "rateStamp" INTEGER NOT NULL DEFAULT 0
 )';
         }
 
