@@ -24,6 +24,7 @@
  *   category:create --name=... [--slug=] [--description=] [--parent=]
  *   tag:create --name=...
  *   media:upload <文件路径>
+ *   verify                                  API 体检：逐项检测读写是否正常
  *   login                           交互式保存站点与令牌
  *
  * 全局选项：
@@ -116,6 +117,7 @@ Typecho 内容管理 CLI v1.0.0（Api 插件配套客户端）
   media:upload <文件路径>
 
 账号:
+  verify                                  API 体检：逐项检测读写是否正常
   login                                   交互式保存站点与令牌
 
 全局选项:
@@ -379,6 +381,118 @@ function truncate(string $text, int $max): string
     return mb_strlen($text) > $max ? mb_substr($text, 0, $max - 1) . '…' : $text;
 }
 
+// ---------------------------------------------------------------- API 体检
+
+/**
+ * 对站点执行逐项读写体检，结果以 ✓/✗ 打印；任一失败返回非零退出码。
+ * 写入检查使用独立草稿并在成功时自清理；中途失败可能残留草稿。
+ */
+function verifySite(string $site, string $token): int
+{
+    $lines = array();
+    $failed = 0;
+
+    $check = function (string $name, callable $fn) use (&$lines, &$failed) {
+        try {
+            $fn();
+            $lines[] = '✓ ' . $name;
+        } catch (\Throwable $e) {
+            $failed++;
+            $lines[] = '✗ ' . $name . '：' . $e->getMessage();
+        }
+    };
+
+    $expect = function (int $status, string $raw, array $ok = array(200)) {
+        $data = json_decode(cleanBody($raw), true);
+
+        if (!in_array($status, $ok, true) || !is_array($data)) {
+            $message = is_array($data) && isset($data['message']) ? $data['message'] : '';
+            throw new RuntimeException('HTTP ' . $status . ($message !== '' ? '：' . $message : ''));
+        }
+
+        return $data;
+    };
+
+    $version = '';
+
+    $check('站点状态接口', function () use (&$version, $site, $token, $expect) {
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=status');
+        $data = $expect($status, $raw);
+
+        if (empty($data['typecho'])) {
+            throw new RuntimeException('响应缺少版本信息');
+        }
+
+        $version = $data['typecho'];
+    });
+
+    $check('文章列表接口', function () use ($site, $token, $expect) {
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=posts');
+        $expect($status, $raw);
+    });
+
+    $check('文章写入闭环（创建 → 更新 → 删除）', function () use ($site, $token, $expect) {
+        $slug = 'verify-' . substr(bin2hex(random_bytes(5)), 0, 10);
+
+        list($status, $raw) = apiCall($site, $token, 'POST', '?do=post', json_encode(array(
+            'title' => '[verify] 体检草稿', 'slug' => $slug, 'status' => 'save',
+        )));
+        $created = $expect($status, $raw);
+        $cid = (int) ($created['cid'] ?? 0);
+
+        if ($cid <= 0) {
+            throw new RuntimeException('创建失败（未返回 cid）');
+        }
+
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=post&cid=' . $cid);
+        $draft = $expect($status, $raw);
+
+        if ('post_draft' !== $draft['type']) {
+            throw new RuntimeException('草稿类型异常: ' . $draft['type']);
+        }
+
+        list($status, $raw) = apiCall($site, $token, 'PUT', '?do=post&cid=' . $cid,
+            json_encode(array('cid' => $cid, 'status' => 'publish', 'title' => '[verify] 已发布')));
+        $expect($status, $raw);
+
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=post&cid=' . $cid);
+        $published = $expect($status, $raw);
+
+        if ('publish' !== $published['status'] || 'post' !== $published['type']) {
+            throw new RuntimeException('发布状态异常');
+        }
+
+        list($status, $raw) = apiCall($site, $token, 'DELETE', '?do=post&cid=' . $cid);
+        $expect($status, $raw);
+
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=post&cid=' . $cid);
+        $expect($status, $raw, array(404));
+    });
+
+    $check('评论列表接口', function () use ($site, $token, $expect) {
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=comments');
+        $expect($status, $raw);
+    });
+
+    $check('分类与标签列表接口', function () use ($site, $token, $expect) {
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=categories');
+        $expect($status, $raw);
+
+        list($status, $raw) = apiCall($site, $token, 'GET', '?do=tags');
+        $expect($status, $raw);
+    });
+
+    echo implode("\n", $lines), "\n";
+
+    if ($failed > 0) {
+        echo "\n{$failed} 项检查未通过（中途失败可能残留名为 verify-* 的草稿）\n";
+        return 1;
+    }
+
+    echo "\n全部通过，API 运行正常（Typecho {$version}）\n";
+    return 0;
+}
+
 // ---------------------------------------------------------------- 命令实现
 
 function requireArgs(array $args, int $index): string
@@ -564,6 +678,10 @@ switch ($command) {
     case 'media:upload':
         emit(run($site, $token, 'POST', '?do=media', null, requireArgs($args, 0)), $format);
         break;
+
+    case 'verify':
+    case 'doctor':
+        exit(verifySite($site, $token));
 
     default:
         fwrite(STDERR, "未知命令: {$command}（--help 查看用法）\n");

@@ -993,4 +993,40 @@ PHP
         $this->assertSame(2, $exit);
         $this->assertStringContainsString('连接信息', $stderr);
     }
+
+    public function testClientVerifyRunsAllChecks(): void
+    {
+        [$exit, $stdout] = self::runClient(array('verify'));
+
+        $this->assertSame(0, $exit, $stdout);
+        $this->assertStringContainsString('✓ 站点状态接口', $stdout);
+        $this->assertStringContainsString('✓ 文章列表接口', $stdout);
+        $this->assertStringContainsString('✓ 文章写入闭环（创建 → 更新 → 删除）', $stdout);
+        $this->assertStringContainsString('✓ 评论列表接口', $stdout);
+        $this->assertStringContainsString('✓ 分类与标签列表接口', $stdout);
+        $this->assertStringContainsString('全部通过', $stdout);
+
+        // 写入闭环的草稿与发布文章均应自清理
+        $slugs = Db::get()->fetchAll(Db::get()->select('slug')
+            ->from('table.contents')->where('slug LIKE ?', 'verify-%'));
+        $this->assertSame(array(), $slugs);
+    }
+
+    public function testClientVerifyFailsForReadonlyToken(): void
+    {
+        [$exit, $stdout] = self::runClient(array('verify', '--token=' . self::$readonlyToken));
+
+        $this->assertSame(1, $exit);
+        $this->assertStringContainsString('✗ 文章写入闭环', $stdout);
+        $this->assertStringContainsString('posts:write', $stdout);
+        $this->assertStringContainsString('1 项检查未通过', $stdout);
+    }
+
+    public function testClientHelpListsVerify(): void
+    {
+        [$exit, $stdout] = self::runClient(array('--help'));
+
+        $this->assertSame(0, $exit);
+        $this->assertStringContainsString('verify', $stdout);
+    }
 }
