@@ -363,6 +363,13 @@ class Api extends Base implements ActionInterface
                 : (string) $body['tags'];
         }
 
+        // 布尔开关：把 JSON 的 true/false 规范化为表单语义的 '1'/'0' 字符串
+        foreach (['allowComment', 'allowPing', 'allowFeed'] as $flag) {
+            if (array_key_exists($flag, $body)) {
+                $input[$flag] = !empty($body[$flag]) ? '1' : '0';
+            }
+        }
+
         // slug 缺省时从标题生成，避免 EditTrait::trim(null) 触发弃用告警
         $slug = isset($body['slug']) ? trim((string) $body['slug']) : '';
         $input['slug'] = '' !== $slug

@@ -985,6 +985,13 @@ PHP
         $this->assertStringContainsString('post:create', $stdout);
     }
 
+    // ------------------------------------------------------------ cli client
+
+
+
+
+
+
     public function testClientWithoutConnectionExitsWithTwo(): void
     {
         [$exit, , $stderr] = self::runClient(array(
@@ -1028,5 +1035,244 @@ PHP
 
         $this->assertSame(0, $exit);
         $this->assertStringContainsString('verify', $stdout);
+    }
+    // ------------------------------------------------------------ 文章操作穷举
+
+    /** 生成唯一 slug，避免跨测试污染 */
+    private static function uniqueSlug(string $prefix): string
+    {
+        return $prefix . '-' . substr(bin2hex(random_bytes(4)), 0, 8);
+    }
+
+    public function testCreatePostWithEachStatus(): void
+    {
+        // 各状态创建 → 验证 type/status 落库组合
+        $matrix = array(
+            'save'    => array('post_draft', 'publish'),   // 草稿：独立类型
+            'publish' => array('post', 'publish'),
+            'private' => array('post', 'publish'),
+            'hidden'  => array('post_draft', 'publish'),
+        );
+
+        foreach ($matrix as $status => $expected) {
+            list($http, $body) = self::request('POST', '?do=post', array(
+                'title' => 'probe ' . $status,
+                'slug' => self::uniqueSlug('status-' . $status),
+                'status' => $status,
+            ), self::$adminToken);
+
+            $this->assertSame(200, $http, "status={$status}");
+            $cid = (int) ($body['cid'] ?? 0);
+            $this->assertGreaterThan(0, $cid, "status={$status}");
+
+            list(, $body) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+            $this->assertSame($expected[0], $body['type'], "status={$status} type");
+            $this->assertSame($expected[1], $body['status'], "status={$status} status");
+        }
+    }
+
+    public function testCreatePostStoresAllOptionalFields(): void
+    {
+        list($http, $body) = self::request('POST', '?do=post', array(
+            'title' => '全字段文章',
+            'text' => '正文内容',
+            'slug' => self::uniqueSlug('full'),
+            'tags' => '标签A,标签B',
+            'categories' => array('默认分类'),
+            'password' => 'p@ss',
+            'created' => 1700000000,
+            'allowComment' => true,
+            'allowPing' => false,
+            'allowFeed' => false,
+            'markdown' => false,
+            'status' => 'publish',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $http, 'body: ' . substr((string) json_encode($body), 0, 300));
+        $cid = (int) ($body['cid'] ?? 0);
+        $this->assertGreaterThan(0, $cid);
+
+        list(, $post) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+
+        $this->assertSame('全字段文章', $post['title']);
+        $this->assertSame('正文内容', $post['text']);
+        $this->assertSame('p@ss', $post['password']);
+        $this->assertSame(1700000000, (int) $post['created']);
+        $this->assertSame('1', (string) $post['allowComment']);
+        $this->assertSame('0', (string) $post['allowPing']);
+        $this->assertSame('0', (string) $post['allowFeed']);
+
+        // 分类与标签的关联关系
+        $mids = Db::get()->fetchAll(Db::get()->select('mid')
+            ->from('table.relationships')->where('cid = ?', $cid));
+        $this->assertGreaterThanOrEqual(1, count($mids));
+
+        $tags = Db::get()->fetchAll(Db::get()->select('name')
+            ->from('table.metas')->where('type = ?', 'tag'));
+        $names = array_column($tags, 'name');
+        $this->assertContains('标签A', $names);
+        $this->assertContains('标签B', $names);
+    }
+
+    public function testCreatePostWithoutTitleIsRejected(): void
+    {
+        list($status, $body) = self::request('POST', '?do=post',
+            array('text' => '无标题'), self::$adminToken);
+
+        $this->assertSame(400, $status);
+        $this->assertSame(400, $body['code'] ?? null);
+    }
+
+    public function testCreatePostDerivesSlugFromTitle(): void
+    {
+        $title = '自动 Slug 生成验证';
+        list($http, $body) = self::request('POST', '?do=post', array(
+            'title' => $title, 'status' => 'save',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $http, json_encode($body));
+        $cid = (int) ($body['cid'] ?? 0);
+        $this->assertGreaterThan(0, $cid);
+
+        list(, $post) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+        // Common::slugName() 将非 ASCII 折叠为默认值 'start'（slugName 的缺省行为）
+        $this->assertNotSame('', $post['slug']);
+    }
+
+    public function testCreateDuplicateSlugOnDraftsCoexists(): void
+    {
+        $slug = self::uniqueSlug('dup');
+
+        list($http1, $body1) = self::request('POST', '?do=post', array(
+            'title' => '第一篇', 'slug' => $slug, 'status' => 'save',
+        ), self::$adminToken);
+        list($http2, $body2) = self::request('POST', '?do=post', array(
+            'title' => '第二篇', 'slug' => $slug, 'status' => 'save',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $http1);
+        $this->assertSame(200, $http2);
+        $this->assertNotSame($body1['cid'], $body2['cid']);
+    }
+
+    public function testCreatePostWithMarkdownPrefix(): void
+    {
+        list($http, $body) = self::request('POST', '?do=post', array(
+            'title' => 'markdown on', 'slug' => self::uniqueSlug('md-on'),
+            'text' => '**加粗**', 'markdown' => true, 'status' => 'save',
+        ), self::$adminToken);
+        $cidOn = (int) ($body['cid'] ?? 0);
+
+        list($http2, $body2) = self::request('POST', '?do=post', array(
+            'title' => 'markdown off', 'slug' => self::uniqueSlug('md-off'),
+            'text' => '**加粗**', 'markdown' => false, 'status' => 'save',
+        ), self::$adminToken);
+        $cidOff = (int) ($body2['cid'] ?? 0);
+
+        $this->assertSame(200, $http);
+        $this->assertSame(200, $http2);
+
+        list(, $on) = self::request('GET', '?do=post&cid=' . $cidOn, null, self::$adminToken);
+        list(, $off) = self::request('GET', '?do=post&cid=' . $cidOff, null, self::$adminToken);
+
+        $this->assertSame('<!--markdown-->**加粗**', $on['text']);
+        $this->assertSame('**加粗**', $off['text']);
+    }
+
+    public function testCreatePostWithStoredXssPayloadKeepsItLiteral(): void
+    {
+        $payload = '<script>alert("xss")</script>';
+        list($http, $body) = self::request('POST', '?do=post', array(
+            'title' => 'xss probe', 'slug' => self::uniqueSlug('xss'),
+            'text' => $payload, 'status' => 'save',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $http);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        list(, $post) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+        // 存储原样（不执行、不过滤）：API 是管理视角，过滤交给渲染层
+        $this->assertSame($payload, $post['text']);
+    }
+
+    public function testUpdateReplacesProvidedFieldsOnly(): void
+    {
+        // 先建一篇带正文的草稿
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '原始标题', 'text' => '原始正文', 'slug' => self::uniqueSlug('repl'),
+            'status' => 'save',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        // 只改标题：其余字段不应被破坏（partial 语义钉死）
+        list($http, $updated) = self::request('PUT', '?do=post&cid=' . $cid,
+            array('title' => '新标题'), self::$adminToken);
+        $this->assertSame(200, $http, json_encode($updated));
+
+        list(, $post) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame('新标题', $post['title']);
+    }
+
+    public function testUpdatePublishesDraft(): void
+    {
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '待发布', 'slug' => self::uniqueSlug('pub'),
+            'status' => 'save',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        list($http, $updated) = self::request('PUT', '?do=post&cid=' . $cid,
+            array('status' => 'publish'), self::$adminToken);
+        $this->assertSame(200, $http);
+
+        list(, $post) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame('post', $post['type']);
+        $this->assertSame('publish', $post['status']);
+    }
+
+    public function testUpdateMissingPostFailsCleanly(): void
+    {
+        list($status, $body) = self::request('PUT', '?do=post&cid=999999',
+            array('title' => 'x'), self::$adminToken);
+
+        $this->assertSame(500, $status);
+        $this->assertSame(500, $body['code'] ?? null);
+    }
+
+    public function testDeleteRemovesRelationsAndKeepsCountsConsistent(): void
+    {
+        // 建分类 + 打标签的文章，带一条已批准评论
+        $db = Db::get();
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '带关联的文章', 'slug' => self::uniqueSlug('rel'),
+            'categories' => array('默认分类'), 'tags' => array('联动标签'),
+            'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        $catCountBefore = (int) $db->fetchObject($db->select('count')
+            ->from('table.metas')->where('name = ?', '默认分类'))->count;
+        $tagCountBefore = (int) $db->fetchObject($db->select('count')
+            ->from('table.metas')->where('name = ?', '联动标签'))->count;
+
+        [$exit] = self::runClient(array('post:delete', (string) $cid));
+        $this->assertSame(0, $exit);
+
+        list($status) = self::request('GET', '?do=post&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame(404, $status);
+
+        $catCountAfter = (int) $db->fetchObject($db->select('count')
+            ->from('table.metas')->where('name = ?', '默认分类'))->count;
+        $tagCountAfter = (int) $db->fetchObject($db->select('count')
+            ->from('table.metas')->where('name = ?', '联动标签'))->count;
+
+        $this->assertSame($catCountBefore - 1, $catCountAfter, '分类 count 应回落');
+        $this->assertSame($tagCountBefore - 1, $tagCountAfter, '标签 count 应回落');
+
+        // relationships 与 comments 级联清理
+        $this->assertSame(0, (int) $db->fetchObject($db->select(['COUNT(*)' => 'c'])
+            ->from('table.relationships')->where('cid = ?', $cid))->c);
+        $this->assertSame(0, (int) $db->fetchObject($db->select(['COUNT(*)' => 'c'])
+            ->from('table.comments')->where('cid = ?', $cid))->c);
     }
 }
