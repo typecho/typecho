@@ -70,7 +70,12 @@ class Plugin
      */
     public static function rateConfig(\Widget\Options $options): array
     {
-        $config = $options->plugin('Api');
+        // 插件从未在后台保存过配置时，plugin('Api') 会抛异常 —— 全部回落默认值
+        try {
+            $config = $options->plugin('Api');
+        } catch (\Typecho\Plugin\Exception $e) {
+            $config = null;
+        }
 
         return [
             'enabled' => null === $config || '0' !== (string) ($config->rateLimitEnabled ?? '1'),

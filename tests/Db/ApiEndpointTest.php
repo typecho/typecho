@@ -671,6 +671,34 @@ PHP
         $this->assertSame(404, $status);
         $this->assertSame(404, $body['code'] ?? null);
     }
+    /** 插件从未保存过配置行时，限速回落默认值且请求正常 */
+    public function testRateConfigFallsBackWithoutConfigRow(): void
+    {
+        $db = Db::get();
+        $db->query($db->delete('table.options')
+            ->where('name = ?', 'plugin:Api'), Db::WRITE);
+
+        $rateToken = Plugin::createToken(self::$adminUid, 'no-config', ['read']);
+        // 默认 max=120：第 119 次放行，第 120 次 429
+        $db->query($db->update('table.apptokens')
+            ->rows(['rateCount' => 119, 'rateStamp' => time()])
+            ->where('publicId = ?', $rateToken['publicId']), Db::WRITE);
+
+        [$status] = self::request('GET', '?do=status', null, $rateToken['token']);
+        $this->assertSame(200, $status);
+
+        [$status, $body] = self::request('GET', '?do=status', null, $rateToken['token']);
+        $this->assertSame(429, $status);
+        $this->assertSame(429, $body['code'] ?? null);
+
+        // 恢复配置行，避免影响后续测试
+        $db->query($db->insert('table.options')->rows([
+            'name' => 'plugin:Api', 'user' => 0,
+            'value' => serialize(['rateLimitEnabled' => '1',
+                'rateWindow' => '60', 'rateMax' => '1000']),
+        ]), Db::WRITE);
+    }
+
     // ------------------------------------------------------------ admin panel
 
     private static function panelUrl(): string
