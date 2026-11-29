@@ -859,4 +859,113 @@ PHP
                 ->where('name = ?', 'plugin:Api'), Db::WRITE);
         }
     }
+
+    // ------------------------------------------------------------ cli client
+
+    /**
+     * 运行 usr/plugins/Api/client/typecho.php 子进程（已带站点与令牌参数）
+     *
+     * @return array{0: int, 1: string, 2: string} [exit code, stdout, stderr]
+     */
+    private static function runClient(array $args, bool $withConnection = true): array
+    {
+        $cmd = array_merge([PHP_BINARY,
+            dirname(__DIR__, 2) . '/usr/plugins/Api/client/typecho.php'],
+            $withConnection ? array('--site=' . self::$base,
+                '--token=' . self::$adminToken) : array(), $args);
+
+        $process = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $stdout = stream_get_contents($pipes[1]);
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+
+        return [proc_close($process), $stdout, $stderr];
+    }
+
+    public function testClientStatusOutputsMachineReadableJson(): void
+    {
+        [$exit, $stdout, $stderr] = self::runClient(array('status'));
+
+        file_put_contents(dirname(__DIR__) . '/client-85.debug',
+            'exit=' . $exit . ' stderr=' . $stderr . ' stdout=' . substr($stdout, 0, 300));
+        $this->assertSame(0, $exit);
+        $this->assertSame(Common::VERSION,
+            json_decode($stdout, true)['typecho'] ?? null);
+    }
+
+    public function testClientPostLifecycle(): void
+    {
+        $markdown = dirname(__DIR__) . '/cli-post.md';
+        file_put_contents($markdown, '<!--markdown-->cli body');
+
+        try {
+            [$exit, $stdout] = self::runClient(array('post:create',
+                '--title=CLI 帖子', '--file=' . $markdown, '--slug=cli-post',
+                '--status=publish'));
+            $this->assertSame(0, $exit);
+            $cid = json_decode($stdout, true)['cid'] ?? 0;
+            $this->assertGreaterThan(0, $cid);
+
+            [$exit, $post] = self::runClient(array('post:get', (string) $cid));
+            $this->assertSame(0, $exit);
+            $post = json_decode($post, true);
+            $this->assertSame('CLI 帖子', $post['title']);
+            $this->assertSame('publish', $post['status']);
+
+            [$exit] = self::runClient(array('post:delete', (string) $cid));
+            $this->assertSame(0, $exit);
+        } finally {
+            @unlink($markdown);
+        }
+    }
+
+    public function testClientCommentModeration(): void
+    {
+        $db = Db::get();
+        $coid = (int) $db->query($db->insert('table.comments')->rows([
+            'cid' => self::$seededCid, 'created' => time(), 'author' => 'cli',
+            'authorId' => 0, 'ownerId' => self::$adminUid, 'mail' => 'c@example.com',
+            'ip' => '127.0.0.1', 'text' => 'cli moderation', 'type' => 'comment',
+            'status' => 'waiting', 'parent' => 0,
+        ]), Db::WRITE, Db::INSERT);
+
+        [$exit, $stdout] = self::runClient(array('comment:update',
+            (string) $coid, '--status=approved'));
+        $this->assertSame(0, $exit);
+        $this->assertSame('approved', json_decode($stdout, true)['status'] ?? null);
+    }
+
+    public function testClientApiErrorExitsWithOne(): void
+    {
+        [$exit, , $stderr] = self::runClient(array('post:get', '999999'));
+
+        $this->assertSame(1, $exit);
+        $this->assertStringContainsString('不存在', $stderr);
+    }
+
+    public function testClientTableOutput(): void
+    {
+        [$exit, $stdout] = self::runClient(array('category:list', '--format=table'));
+
+        $this->assertSame(0, $exit);
+        $this->assertStringContainsString('默认分类', $stdout);
+    }
+
+    public function testClientHelp(): void
+    {
+        [$exit, $stdout] = self::runClient(array('--help'));
+
+        $this->assertSame(0, $exit);
+        $this->assertStringContainsString('post:create', $stdout);
+    }
+
+    public function testClientWithoutConnectionExitsWithTwo(): void
+    {
+        [$exit, , $stderr] = self::runClient(array(
+            '--config=' . dirname(__DIR__) . '/missing-config.json', 'status'), false);
+
+        $this->assertSame(2, $exit);
+        $this->assertStringContainsString('连接信息', $stderr);
+    }
 }
