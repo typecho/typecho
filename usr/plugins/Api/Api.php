@@ -41,6 +41,7 @@ class Api extends Base implements ActionInterface
         'DELETE post'          => ['posts:write', 'editor'],
         'GET comments'         => ['read', 'subscriber'],
         'PUT comment'          => ['comments:moderate', 'editor'],
+        'PUT comment-edit'     => ['comments:moderate', 'editor'],
         'DELETE comment'       => ['comments:moderate', 'editor'],
         'GET categories'       => ['read', 'subscriber'],
         'POST category'        => ['metas:write', 'editor'],
@@ -158,6 +159,9 @@ class Api extends Base implements ActionInterface
                     (int) ($body['coid'] ?? $this->request->filter('int')->get('coid', 0)),
                     (string) ($body['status'] ?? $this->request->get('status', ''))
                 ));
+                break;
+            case 'PUT comment-edit':
+                $this->json($this->editComment($this->request->filter('int')->get('coid', 0)));
                 break;
             case 'DELETE comment':
                 $this->json($this->deleteComment($this->request->filter('int')->get('coid', 0)));
@@ -497,6 +501,30 @@ class Api extends Base implements ActionInterface
         }
 
         return ['coid' => $coid, 'status' => $row['status']];
+    }
+
+    /** 编辑评论的作者/正文/邮箱/链接/时间，复用核心 Comments\Edit::editComment() */
+    private function editComment(int $coid): array
+    {
+        if ($coid <= 0) {
+            $this->fail(400, 'coid 参数缺失');
+        }
+
+        // JSON body 不会自动进 \$_POST：把字段合并进 widget 的请求参数，
+        // 让核心的 request->get() 在 proxy 模式下优先读取它们
+        $edit = CommentsEdit::alloc(null, array_merge(['coid' => $coid], $this->body()));
+        $this->sandbox(function () use ($edit) {
+            $edit->editComment();
+        });
+
+        $row = $this->db->fetchRow($this->db->select('coid', 'author', 'mail', 'url', 'text', 'created')
+            ->from('table.comments')->where('coid = ?', $coid));
+
+        if (!$row) {
+            $this->fail(404, '评论不存在');
+        }
+
+        return $row;
     }
 
     private function deleteComment(int $coid): array

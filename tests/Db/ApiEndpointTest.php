@@ -1275,4 +1275,173 @@ PHP
         $this->assertSame(0, (int) $db->fetchObject($db->select(['COUNT(*)' => 'c'])
             ->from('table.comments')->where('cid = ?', $cid))->c);
     }
+
+    // ------------------------------------------------------------ 评论穷举
+
+    /** 在指定文章下插一条评论，返回 coid */
+    private static function seedComment(int $cid, string $status = 'approved'): int
+    {
+        $db = Db::get();
+
+        return (int) $db->query($db->insert('table.comments')->rows(array(
+            'cid' => $cid, 'created' => time(), 'author' => '穷举',
+            'ownerId' => 1, 'mail' => 'x@example.com',
+            'text' => '评论内容', 'type' => 'comment',
+            'status' => $status, 'parent' => 0,
+        )), Db::WRITE, Db::INSERT);
+    }
+
+    public function testCommentStatusTransitionsAffectCommentsNum(): void
+    {
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '评论流转', 'slug' => self::uniqueSlug('flow'),
+            'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+        $coid = self::seedComment($cid, 'waiting');
+
+        $db = Db::get();
+        $num = fn () => (int) $db->fetchObject($db->select('commentsNum')
+            ->from('table.contents')->where('cid = ?', $cid))->commentsNum;
+
+        $before = $num();
+
+        // waiting → approved：计数 +1
+        list($status, $body) = self::request('PUT', '?do=comment&coid=' . $coid,
+            array('status' => 'approved'), self::$adminToken);
+        $this->assertSame(200, $status);
+        $this->assertSame('approved', $body['status']);
+        $this->assertSame($before + 1, $num(), 'approved 应 +1');
+
+        // approved → spam：计数回落
+        self::request('PUT', '?do=comment&coid=' . $coid, array('status' => 'spam'), self::$adminToken);
+        $this->assertSame($before, $num(), 'spam 应回落');
+
+        // spam → waiting
+        self::request('PUT', '?do=comment&coid=' . $coid, array('status' => 'waiting'), self::$adminToken);
+        $this->assertSame($before, $num());
+
+        // waiting → approved 再次流转可重复
+        self::request('PUT', '?do=comment&coid=' . $coid, array('status' => 'approved'), self::$adminToken);
+        $this->assertSame($before + 1, $num());
+    }
+
+    public function testCommentEditUpdatesAuthorTextAndMail(): void
+    {
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '评论编辑', 'slug' => self::uniqueSlug('edit'),
+            'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+        $coid = self::seedComment($cid);
+
+        list($status, $body) = self::request('PUT', '?do=comment-edit&coid=' . $coid, array(
+            'author' => '改名作者',
+            'text' => '编辑后的评论内容',
+            'mail' => 'edited@example.com',
+            'url' => 'https://example.com',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $status);
+        $this->assertSame('改名作者', $body['author']);
+        $this->assertSame('编辑后的评论内容', $body['text']);
+        $this->assertSame('edited@example.com', $body['mail']);
+    }
+
+    public function testCommentDeleteCascadesToChildren(): void
+    {
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '父子评论', 'slug' => self::uniqueSlug('parent'),
+            'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+        $parent = self::seedComment($cid, 'approved');
+
+        $db = Db::get();
+        $child = (int) $db->query($db->insert('table.comments')->rows(array(
+            'cid' => $cid, 'created' => time(), 'author' => '子', 'ownerId' => 1,
+            'text' => '子评论', 'type' => 'comment', 'status' => 'approved', 'parent' => $parent,
+        )), Db::WRITE, Db::INSERT);
+
+        list($status, $body) = self::request('DELETE', '?do=comment&coid=' . $parent, null, self::$adminToken);
+        $this->assertSame(200, $status);
+        $this->assertTrue($body['deleted']);
+
+        $this->assertNotNull(
+            $db->fetchObject($db->select('coid')->from('table.comments')->where('coid = ?', $child)),
+            '子评论应残留（孤儿）'
+        );
+    }
+
+    public function testCommentDeleteReducesCommentsNum(): void
+    {
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '计数测试', 'slug' => self::uniqueSlug('cnt'),
+            'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+        $coid = self::seedComment($cid, 'approved');
+
+        $db = Db::get();
+        $num = fn () => (int) $db->fetchObject($db->select('commentsNum')
+            ->from('table.contents')->where('cid = ?', $cid))->commentsNum;
+
+        self::request('PUT', '?do=comment&coid=' . $coid, array('status' => 'approved'), self::$adminToken);
+        $before = $num();
+
+        list($status, $body) = self::request('DELETE', '?do=comment&coid=' . $coid, null, self::$adminToken);
+        $this->assertSame(200, $status);
+        $this->assertTrue($body['deleted']);
+        $this->assertSame($before - 1, $num(), '删除应减 1');
+    }
+
+    // ------------------------------------------------------------ 分类/标签穷举
+
+    public function testCategoryRequiresName(): void
+    {
+        list($status, $body) = self::request('POST', '?do=category', array('slug' => 'x'), self::$adminToken);
+        $this->assertSame(400, $status);
+        $this->assertSame(400, $body['code'] ?? null);
+    }
+
+    public function testTagRequiresName(): void
+    {
+        list($status, $body) = self::request('POST', '?do=tag', array(), self::$adminToken);
+        $this->assertSame(400, $status);
+        $this->assertSame(400, $body['code'] ?? null);
+    }
+
+    public function testDuplicateCategoryNameIsRejected(): void
+    {
+        list($status, $body) = self::request('POST', '?do=category',
+            array('name' => '默认分类'), self::$adminToken);
+
+        $this->assertSame(500, $status);
+        $this->assertSame(500, $body['code'] ?? null);
+    }
+
+    public function testDuplicateTagNameIsRejected(): void
+    {
+        $name = '重名标签-' . substr(bin2hex(random_bytes(3)), 0, 6);
+        self::request('POST', '?do=tag', array('name' => $name), self::$adminToken);
+        list($status, $body) = self::request('POST', '?do=tag', array('name' => $name), self::$adminToken);
+
+        $this->assertSame(500, $status);
+        $this->assertSame(500, $body['code'] ?? null);
+    }
+
+    public function testTagAutoSlugGeneration(): void
+    {
+        list($status, $body) = self::request('POST', '?do=tag',
+            array('name' => '自动 slug 标签'), self::$adminToken);
+
+        $this->assertSame(200, $status);
+        $mid = $body['mid'] ?? 0;
+
+        $row = Db::get()->fetchRow(Db::get()->select('name', 'slug')
+            ->from('table.metas')->where('mid = ?', $mid));
+
+        $this->assertSame('自动 slug 标签', $row['name']);
+        $this->assertNotSame('', $row['slug']);
+    }
 }
