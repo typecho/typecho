@@ -26,12 +26,15 @@ class Plugin
     public static function activate()
     {
         Helper::addAction('api', '\TypechoPlugin\Api\Api');
+        Helper::addPanel(1, 'Api/panel.php', _t('应用令牌'), _t('自动化接入令牌管理'),
+            'administrator');
         self::createTable();
     }
 
     public static function deactivate()
     {
         Helper::removeAction('api');
+        Helper::removePanel(1, 'Api/panel.php');
     }
 
     /**

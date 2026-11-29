@@ -27,6 +27,8 @@ final class ApiEndpointTest extends TestCase
     private static ?string $docroot = null;
     private static ?string $dbFile = null;
     private static int $adminUid = 0;
+    private static string $adminAuthCode = '';
+    private static string $secret = '';
     private static int $seededCid = 0;
     private static int $seededWaitingCoid = 0;
     private static int $seededApprovedCoid = 0;
@@ -42,8 +44,12 @@ final class ApiEndpointTest extends TestCase
         self::$docroot = sys_get_temp_dir() . '/typecho-api-docroot-' . bin2hex(random_bytes(4));
         mkdir(self::$docroot);
 
-        // 1) isolated docroot: index.php + generated config pointing at the fixture db
+        // 1) isolated docroot: index.php + a COPY of admin/ + generated config pointing
+        // at the fixture db. admin/ must be COPIED, not symlinked: PHP resolves
+        // __DIR__ through symlinks, so admin/common.php's ../config.inc.php would
+        // otherwise load the developer's real install (its options table may be empty).
         copy($root . '/index.php', self::$docroot . '/index.php');
+        self::copyDir($root . '/admin', self::$docroot . '/admin');
 
         $config = str_replace(
             ['{{ROOT}}', '{{DBFILE}}'],
@@ -131,15 +137,23 @@ PHP
             'commentsRequireModeration' => 0,
             'commentsWhitelist' => 0,
             'attachmentTypes' => '@image@',
-            'secret' => Common::randString(32, true),
+            'secret' => ($secret = Common::randString(32, true)),
             'installed' => 1,
             'allowXmlRpc' => 2,
             'actionTable' => json_encode(['api' => '\TypechoPlugin\Api\Api']),
+            'panelTable' => json_encode([
+                // same shape Helper::addPanel() writes: child[1] feeds admin/menu.php
+                'child' => ['1' => [['应用令牌', '令牌管理',
+                    'extending.php?panel=' . urlencode('Api/panel.php'), 'administrator', false, '']]],
+                'file' => [urlencode('Api/panel.php')],
+            ]),
             'routingTable' => json_encode(self::defaultRouters()),
         ] as $name => $value) {
             $db->query($db->insert('table.options')
                 ->rows(['name' => $name, 'user' => 0, 'value' => $value]), Db::WRITE);
         }
+
+        self::$secret = $secret;
 
         // default category referenced by defaultCategory
         $db->query($db->insert('table.metas')->rows([
@@ -168,6 +182,13 @@ PHP
             'ip' => '127.0.0.1', 'text' => 'nice post', 'type' => 'comment',
             'status' => 'approved', 'parent' => 0,
         ]), Db::WRITE, Db::INSERT);
+
+        // admin login cookies are emulated exactly the way commitLogin() issues them:
+        // a '$T$' formatted hash of the users.authCode column
+        self::$adminAuthCode = bin2hex(random_bytes(16));
+        $db->query($db->update('table.users')
+            ->rows(['authCode' => self::$adminAuthCode])
+            ->where('uid = ?', self::$adminUid), Db::WRITE);
 
         // 3) tokens via the plugin's own factory
         Plugin::createTable();
@@ -216,10 +237,7 @@ PHP
         }
 
         if (null !== self::$docroot && is_dir(self::$docroot)) {
-            foreach (glob(self::$docroot . '/*') ?: [] as $file) {
-                @unlink($file);
-            }
-            @rmdir(self::$docroot);
+            self::removeDir(self::$docroot);
         }
 
         if (null !== self::$dbFile) {
@@ -230,6 +248,45 @@ PHP
         self::$base = null;
         self::$docroot = null;
         self::$dbFile = null;
+    }
+
+    private static function copyDir(string $from, string $to): void
+    {
+        mkdir($to, 0777, true);
+
+        foreach (scandir($from) ?: [] as $entry) {
+            if ('.' === $entry || '..' === $entry) {
+                continue;
+            }
+
+            $source = $from . '/' . $entry;
+            $target = $to . '/' . $entry;
+
+            if (is_dir($source)) {
+                self::copyDir($source, $target);
+            } else {
+                copy($source, $target);
+            }
+        }
+    }
+
+    private static function removeDir(string $dir): void
+    {
+        foreach (scandir($dir) ?: [] as $entry) {
+            if ('.' === $entry || '..' === $entry) {
+                continue;
+            }
+
+            $path = $dir . '/' . $entry;
+
+            if (is_dir($path) && !is_link($path)) {
+                self::removeDir($path);
+            } else {
+                @unlink($path);
+            }
+        }
+
+        @rmdir($dir);
     }
 
     private static function defaultRouters(): array
@@ -307,12 +364,27 @@ PHP
         string $path,
         ?array $body = null,
         ?string $token = null,
-        ?string $file = null
+        ?string $file = null,
+        ?string $cookie = null,
+        ?string $referer = null,
+        ?array $form = null
     ): array {
         /** @var Client $client */
         $client = Client::get();
         $client->setTimeout(5)->setOption(CURLOPT_PROXY, '')
             ->setHeader('Accept', 'application/json');
+
+        if (null !== $cookie) {
+            $client->setHeader('Cookie', $cookie);
+        }
+
+        if (null !== $referer) {
+            $client->setHeader('Referer', $referer);
+        }
+
+        if (null !== $form) {
+            $client->setData($form)->setMethod($method);
+        }
 
         if (null !== $token) {
             $client->setHeader('Authorization', 'Bearer ' . $token);
@@ -331,6 +403,54 @@ PHP
         $decoded = json_decode($client->getResponseBody(), true);
 
         return [$client->getResponseStatus(), $decoded, $client->getResponseHeader('location')];
+    }
+
+    /**
+     * @return array{0: int, 1: string, 2: ?string} [status, raw body, location]
+     */
+    private static function rawRequest(
+        string $method,
+        string $path,
+        ?array $body = null,
+        ?string $token = null,
+        ?string $file = null,
+        ?string $cookie = null,
+        ?string $referer = null,
+        ?array $form = null
+    ): array {
+        /** @var Client $client */
+        $client = Client::get();
+        $client->setTimeout(5)->setOption(CURLOPT_PROXY, '')
+            ->setHeader('Accept', 'application/json');
+
+        if (null !== $cookie) {
+            $client->setHeader('Cookie', $cookie);
+        }
+
+        if (null !== $referer) {
+            $client->setHeader('Referer', $referer);
+        }
+
+        if (null !== $form) {
+            $client->setData($form)->setMethod($method);
+        }
+
+        if (null !== $token) {
+            $client->setHeader('Authorization', 'Bearer ' . $token);
+        }
+
+        if (null !== $file) {
+            $client->setFiles(['file' => $file]);
+        } elseif (null !== $body) {
+            $client->setJson($body, $method);
+        } elseif ('POST' === $method || 'PUT' === $method || 'DELETE' === $method) {
+            $client->setMethod($method);
+        }
+
+        $client->send(self::$base . $path);
+
+        return [$client->getResponseStatus(), $client->getResponseBody(),
+            $client->getResponseHeader('location')];
     }
 
     // ------------------------------------------------------------ auth
@@ -565,5 +685,113 @@ PHP
 
         $this->assertSame(404, $status);
         $this->assertSame(404, $body['code'] ?? null);
+    }
+    // ------------------------------------------------------------ admin panel
+
+    private static function panelUrl(): string
+    {
+        return self::$base . '/admin/extending.php?panel=' . urlencode('Api/panel.php');
+    }
+
+    /**
+     * 登录 Cookie 按照核心 commitLogin() 的签发方式仿真：
+     * uid + '$T$' 格式的 users.authCode 哈希
+     */
+    private static function adminCookie(): string
+    {
+        $prefix = md5(self::$base);
+        $salt = 'salt12345';
+        // Common::hash() already emits the '$T$' + salt prefix; Cookie::set() rawurlencodes
+        // the value on the wire and Cookie::get() decodes it
+        $authCode = rawurlencode(Common::hash(self::$adminAuthCode, $salt));
+
+        return $prefix . '__typecho_uid=' . self::$adminUid
+            . '; ' . $prefix . '__typecho_authCode=' . $authCode;
+    }
+
+    /** Security::protect() 期望的 CSRF 值：md5(secret & authCode & uid & referer) */
+    private static function csrfToken(string $referer): string
+    {
+        return md5(self::$secret . '&' . self::$adminAuthCode . '&'
+            . self::$adminUid . '&' . $referer);
+    }
+
+    public function testPanelRequiresLogin(): void
+    {
+        [$status, , $location] = self::rawRequest('GET', '/admin/extending.php?panel='
+            . urlencode('Api/panel.php'));
+
+        // guests land on the first-run welcome page instead of the login form
+        $this->assertSame(302, $status);
+        $this->assertStringContainsString('admin/', (string) $location);
+    }
+
+    public function testPanelRendersForAdmin(): void
+    {
+        [$status, $html, $location] = self::rawRequest('GET', '/admin/extending.php?panel='
+            . urlencode('Api/panel.php'), null, null, null, self::adminCookie());
+
+        file_put_contents(dirname(__DIR__) . '/panel-html.debug', $html);
+        $this->assertSame(200, $status);
+        $this->assertStringContainsString('生成新令牌', $html);
+        $this->assertStringContainsString('posts:write', $html);
+    }
+
+    public function testPanelGeneratesAndRevokesTokens(): void
+    {
+        $referer = self::panelUrl();
+        $cookie = self::adminCookie();
+        $csrf = self::csrfToken($referer);
+
+        // scopes[] travels in the query string: flat form bodies keep PHP 7.4's curl happy
+        [$status] = self::rawRequest('POST', '/admin/extending.php?panel='
+            . urlencode('Api/panel.php') . '&scopes[]=read&scopes[]=posts:write',
+            null, null, null, $cookie, $referer, [
+            '_' => $csrf,
+            'do' => 'generate',
+            'name' => 'panel-made',
+        ]);
+
+        $this->assertSame(302, $status);
+
+        $row = Db::get()->fetchRow(Db::get()->select()
+            ->from('table.apptokens')
+            ->where('name = ?', 'panel-made'));
+
+        $this->assertNotEmpty($row);
+        $this->assertSame((string) self::$adminUid, (string) $row['uid']);
+        $this->assertSame('read,posts:write', $row['scope']);
+
+        Plugin::revokeToken($row['publicId']);
+
+        [$status] = self::rawRequest('POST', '/admin/extending.php?panel='
+            . urlencode('Api/panel.php'), null, null, null, $cookie, $referer, [
+            '_' => $csrf,
+            'do' => 'revoke',
+            'publicId' => 'ffffffffffffffffffffffff',
+        ]);
+
+        $this->assertSame(302, $status);
+    }
+
+    public function testPanelRejectsInvalidCsrf(): void
+    {
+        $before = (int) Db::get()->fetchObject(Db::get()->select(['COUNT(*)' => 'count'])
+            ->from('table.apptokens'))->count;
+
+        [$status] = self::rawRequest('POST', '/admin/extending.php?panel='
+            . urlencode('Api/panel.php'), null, null, null, self::adminCookie(),
+            self::panelUrl(), [
+            'do' => 'generate',
+            'name' => 'csrf-attack',
+            'scopes' => 'read',
+        ]);
+
+        $this->assertSame(302, $status);
+
+        $after = (int) Db::get()->fetchObject(Db::get()->select(['COUNT(*)' => 'count'])
+            ->from('table.apptokens'))->count;
+
+        $this->assertSame($before, $after);
     }
 }
