@@ -1444,4 +1444,238 @@ PHP
         $this->assertSame('自动 slug 标签', $row['name']);
         $this->assertNotSame('', $row['slug']);
     }
+
+    // ------------------------------------------------------------ 回复评论
+
+    public function testReplyCommentCreatesApprovedChild(): void
+    {
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '回复测试', 'slug' => self::uniqueSlug('reply'),
+            'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+        $parent = self::seedComment($cid, 'approved');
+
+        list($status, $body) = self::request('POST', '?do=comment-reply&coid=' . $parent, array(
+            'text' => '管理员的回复内容',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $status);
+        $this->assertSame($parent, (int) $body['parent']);
+        $this->assertSame('approved', $body['status']);
+        $this->assertSame('管理员的回复内容', $body['text']);
+    }
+
+    public function testReplyCommentRejectsMissingParentAndEmptyText(): void
+    {
+        list($status, $body) = self::request('POST', '?do=comment-reply&coid=999999', array(
+            'text' => '不存在父评论的回复',
+        ), self::$adminToken);
+        $this->assertSame(404, $status);
+        $this->assertSame(404, $body['code'] ?? null);
+
+        $parent = self::seedComment(self::$seededCid);
+        list($status, $body) = self::request('POST', '?do=comment-reply&coid=' . $parent,
+            array('text' => ''), self::$adminToken);
+        $this->assertSame(400, $status);
+        $this->assertSame(400, $body['code'] ?? null);
+    }
+
+    // ------------------------------------------------------------ 分类/标签更新与删除
+
+    public function testCategoryUpdateChangesNameAndDescription(): void
+    {
+        list(, $body) = self::request('POST', '?do=category', array(
+            'name' => '待更新分类', 'slug' => self::uniqueSlug('cat'),
+        ), self::$adminToken);
+        $mid = (int) ($body['mid'] ?? 0);
+
+        list($status, $body) = self::request('PUT', '?do=category&mid=' . $mid, array(
+            'name' => '更新后的分类名',
+            'slug' => 'updated-slug',
+            'description' => '更新描述',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $status);
+        $this->assertSame('更新后的分类名', $body['name']);
+        $this->assertSame('updated-slug', $body['slug']);
+        $this->assertSame('更新描述', $body['description']);
+    }
+
+    public function testTagUpdateChangesName(): void
+    {
+        list(, $body) = self::request('POST', '?do=tag', array(
+            'name' => '待更新标签',
+        ), self::$adminToken);
+        $mid = (int) ($body['mid'] ?? 0);
+
+        list($status, $body) = self::request('PUT', '?do=tag&mid=' . $mid, array(
+            'name' => '更新后的标签名',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $status);
+        $this->assertSame('更新后的标签名', $body['name']);
+        $this->assertNotSame('', $body['slug']);
+    }
+
+    public function testMetaUpdateValidatesTypeAndInput(): void
+    {
+        list($status, $body) = self::request('PUT', '?do=tag&mid=1', array(
+            'name' => '不能把分类改成标签',
+        ), self::$adminToken);
+        $this->assertSame(404, $status);
+        $this->assertSame(404, $body['code'] ?? null);
+
+        list(, $created) = self::request('POST', '?do=tag',
+            array('name' => '空名校验-' . self::uniqueSlug('tag')), self::$adminToken);
+        list($status, $body) = self::request('PUT', '?do=tag&mid=' . $created['mid'],
+            array('name' => ''), self::$adminToken);
+        $this->assertSame(400, $status);
+        $this->assertSame(400, $body['code'] ?? null);
+    }
+
+    public function testCategoryDeleteCleansRelationships(): void
+    {
+        $db = Db::get();
+        list(, $body) = self::request('POST', '?do=category', array(
+            'name' => '待删除分类', 'slug' => self::uniqueSlug('delcat'),
+        ), self::$adminToken);
+        $mid = (int) ($body['mid'] ?? 0);
+
+        // 建关联：分类与文章
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '关联分类', 'slug' => self::uniqueSlug('relcat'),
+            'categories' => array('待删除分类'), 'status' => 'publish',
+        ), self::$adminToken);
+
+        list($status, $body) = self::request('DELETE', '?do=category&mid=' . $mid, null, self::$adminToken);
+        $this->assertSame(200, $status);
+        $this->assertTrue($body['deleted']);
+
+        $this->assertSame(0, (int) $db->fetchObject($db->select(['COUNT(*)' => 'c'])
+            ->from('table.relationships')->where('mid = ?', $mid))->c);
+    }
+
+    public function testTagDeleteCleansRelationships(): void
+    {
+        $db = Db::get();
+        list(, $body) = self::request('POST', '?do=tag', array(
+            'name' => '待删除标签',
+        ), self::$adminToken);
+        $mid = (int) ($body['mid'] ?? 0);
+
+        list(, $body) = self::request('POST', '?do=post', array(
+            'title' => '关联标签', 'slug' => self::uniqueSlug('reltag'),
+            'tags' => array('待删除标签'), 'status' => 'publish',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+        $this->assertSame(1, (int) $db->fetchObject($db->select(['COUNT(*)' => 'c'])
+            ->from('table.relationships')->where('cid = ? AND mid = ?', $cid, $mid))->c);
+
+        list($status, $body) = self::request('DELETE', '?do=tag&mid=' . $mid, null, self::$adminToken);
+        $this->assertSame(200, $status);
+        $this->assertTrue($body['deleted']);
+        $this->assertSame(0, (int) $db->fetchObject($db->select(['COUNT(*)' => 'c'])
+            ->from('table.relationships')->where('mid = ?', $mid))->c);
+    }
+
+    // ------------------------------------------------------------ 页面 CRUD
+
+    public function testPagesListAndSinglePage(): void
+    {
+        list($status, $body) = self::request('POST', '?do=page', array(
+            'title' => '页面探针', 'slug' => self::uniqueSlug('page'),
+            'status' => 'publish',
+        ), self::$adminToken);
+
+        $this->assertSame(200, $status);
+        $cid = (int) ($body['cid'] ?? 0);
+        $this->assertGreaterThan(0, $cid);
+
+        list($status, $body) = self::request('GET', '?do=pages', null, self::$adminToken);
+        $this->assertSame(200, $status);
+        $cids = array_map('intval', array_column($body['list'], 'cid'));
+        $this->assertContains($cid, $cids);
+
+        list($status, $body) = self::request('GET', '?do=page&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame('页面探针', $body['title']);
+        $this->assertSame('page', $body['type']);
+    }
+
+    public function testPageCreateDraftAndPublish(): void
+    {
+        list(, $body) = self::request('POST', '?do=page', array(
+            'title' => '草稿页面', 'slug' => self::uniqueSlug('draftpage'),
+            'status' => 'save',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        list(, $body) = self::request('GET', '?do=page&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame('page_draft', $body['type']);
+
+        list($status, $body) = self::request('PUT', '?do=page&cid=' . $cid,
+            array('status' => 'publish'), self::$adminToken);
+        $this->assertSame(200, $status);
+
+        list(, $body) = self::request('GET', '?do=page&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame('page', $body['type']);
+        $this->assertSame('publish', $body['status']);
+    }
+
+    public function testPagePartialUpdatePreservesPublicationAndFields(): void
+    {
+        list($status, $body) = self::request('POST', '?do=page', array(
+            'title' => '页面原始标题', 'text' => '页面原始正文',
+            'slug' => self::uniqueSlug('partial-page'), 'status' => 'publish',
+            'allowComment' => false, 'allowPing' => false, 'allowFeed' => true,
+            'created' => 1700000000, 'order' => 7,
+        ), self::$adminToken);
+        $this->assertSame(200, $status);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        list($status, $body) = self::request('PUT', '?do=page&cid=' . $cid,
+            array('title' => '页面新标题'), self::$adminToken);
+        $this->assertSame(200, $status);
+
+        list(, $page) = self::request('GET', '?do=page&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame('页面新标题', $page['title']);
+        $this->assertSame('页面原始正文', $page['text']);
+        $this->assertSame('page', $page['type']);
+        $this->assertSame('publish', $page['status']);
+        $this->assertSame('0', (string) $page['allowComment']);
+        $this->assertSame('0', (string) $page['allowPing']);
+        $this->assertSame('1', (string) $page['allowFeed']);
+        $this->assertSame(1700000000, (int) $page['created']);
+        $this->assertSame(7, (int) $page['order']);
+    }
+
+    public function testPageValidatesInputAndMissingId(): void
+    {
+        list($status, $body) = self::request('POST', '?do=page', array(
+            'text' => '没有标题',
+        ), self::$adminToken);
+        $this->assertSame(400, $status);
+        $this->assertSame(400, $body['code'] ?? null);
+
+        list($status, $body) = self::request('GET', '?do=page&cid=999999', null, self::$adminToken);
+        $this->assertSame(404, $status);
+        $this->assertSame(404, $body['code'] ?? null);
+    }
+
+    public function testPageDelete(): void
+    {
+        list(, $body) = self::request('POST', '?do=page', array(
+            'title' => '待删页面', 'slug' => self::uniqueSlug('delpage'),
+            'status' => 'save',
+        ), self::$adminToken);
+        $cid = (int) ($body['cid'] ?? 0);
+
+        list($status, $body) = self::request('DELETE', '?do=page&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame(200, $status);
+        $this->assertTrue($body['deleted']);
+
+        list($status) = self::request('GET', '?do=page&cid=' . $cid, null, self::$adminToken);
+        $this->assertSame(404, $status);
+    }
+
 }

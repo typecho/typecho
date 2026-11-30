@@ -39,14 +39,24 @@ class Api extends Base implements ActionInterface
         'POST post'            => ['posts:write', 'contributor'],
         'PUT post'             => ['posts:write', 'contributor'],
         'DELETE post'          => ['posts:write', 'editor'],
+        'GET pages'            => ['read', 'subscriber'],
+        'GET page'             => ['read', 'subscriber'],
+        'POST page'            => ['posts:write', 'contributor'],
+        'PUT page'             => ['posts:write', 'contributor'],
+        'DELETE page'          => ['posts:write', 'editor'],
         'GET comments'         => ['read', 'subscriber'],
         'PUT comment'          => ['comments:moderate', 'editor'],
         'PUT comment-edit'     => ['comments:moderate', 'editor'],
+        'POST comment-reply'   => ['comments:moderate', 'editor'],
         'DELETE comment'       => ['comments:moderate', 'editor'],
         'GET categories'       => ['read', 'subscriber'],
         'POST category'        => ['metas:write', 'editor'],
+        'PUT category'         => ['metas:write', 'editor'],
+        'DELETE category'      => ['metas:write', 'editor'],
         'GET tags'             => ['read', 'subscriber'],
         'POST tag'             => ['metas:write', 'editor'],
+        'PUT tag'              => ['metas:write', 'editor'],
+        'DELETE tag'           => ['metas:write', 'editor'],
         'POST media'           => ['media:write', 'contributor'],
     ];
 
@@ -150,6 +160,21 @@ class Api extends Base implements ActionInterface
             case 'DELETE post':
                 $this->json($this->deletePost($this->requestCid()));
                 break;
+            case 'GET pages':
+                $this->json($this->pages());
+                break;
+            case 'GET page':
+                $this->json($this->page($this->requestCid()));
+                break;
+            case 'POST page':
+                $this->json($this->writePage(null));
+                break;
+            case 'PUT page':
+                $this->json($this->writePage($this->requestCid()));
+                break;
+            case 'DELETE page':
+                $this->json($this->deletePage($this->requestCid()));
+                break;
             case 'GET comments':
                 $this->json($this->comments());
                 break;
@@ -163,8 +188,23 @@ class Api extends Base implements ActionInterface
             case 'PUT comment-edit':
                 $this->json($this->editComment($this->request->filter('int')->get('coid', 0)));
                 break;
+            case 'POST comment-reply':
+                $this->json($this->replyComment($this->request->filter('int')->get('coid', 0)));
+                break;
             case 'DELETE comment':
                 $this->json($this->deleteComment($this->request->filter('int')->get('coid', 0)));
+                break;
+            case 'PUT category':
+                $this->json($this->updateMeta('category'));
+                break;
+            case 'DELETE category':
+                $this->json($this->deleteMeta('category'));
+                break;
+            case 'PUT tag':
+                $this->json($this->updateMeta('tag'));
+                break;
+            case 'DELETE tag':
+                $this->json($this->deleteMeta('tag'));
                 break;
             case 'GET categories':
                 $this->json($this->metas('category'));
@@ -452,6 +492,122 @@ class Api extends Base implements ActionInterface
         return ['cid' => $cid, 'deleted' => null === $left];
     }
 
+    // ---------------------------------------------------------------- pages
+
+    private function pages(): array
+    {
+        $rows = $this->db->fetchAll($this->db->select('cid', 'title', 'slug', 'created',
+            'modified', 'status', 'type', 'authorId', 'commentsNum')
+            ->from('table.contents')
+            ->where('type = ? OR type = ?', 'page', 'page_draft')
+            ->order('created', Db::SORT_DESC));
+
+        return ['list' => $rows];
+    }
+
+    private function page(int $cid): array
+    {
+        $row = $this->db->fetchRow($this->db->select()
+            ->from('table.contents')
+            ->where('cid = ? AND (type = ? OR type = ?)', $cid, 'page', 'page_draft')
+            ->limit(1));
+
+        if (!$row) {
+            $this->fail(404, '页面不存在');
+        }
+
+        return $row;
+    }
+
+    /** 页面写入：字段与后台 writePage 一致（无分类/标签，有模板/顺序） */
+    private function writePage(?int $cid): array
+    {
+        $body = $this->body();
+        $current = null !== $cid ? $this->page($cid) : null;
+        $data = array_merge($current ?? [], $body);
+        $title = trim((string) ($data['title'] ?? ''));
+
+        if ('' === $title && null === $cid) {
+            $this->fail(400, 'title 不能为空');
+        }
+
+        // 隐藏页面使用 status 存储；更新时映射回核心表单的 visibility 字段
+        if ($current && !array_key_exists('visibility', $body)) {
+            $data['visibility'] = $current['status'];
+        }
+
+        $input = [];
+        foreach (['title', 'text', 'slug', 'template', 'order', 'visibility',
+            'allowComment', 'allowPing', 'allowFeed', 'created'] as $field) {
+            if (array_key_exists($field, $data)) {
+                $input[$field] = $data[$field];
+            }
+        }
+
+        // 布尔开关规范化为表单字符串
+        foreach (['allowComment', 'allowPing', 'allowFeed'] as $flag) {
+            if (array_key_exists($flag, $data)) {
+                $input[$flag] = !empty($data[$flag]) ? '1' : '0';
+            }
+        }
+
+        $slug = isset($data['slug']) ? trim((string) $data['slug']) : '';
+        $input['slug'] = '' !== $slug
+            ? $slug
+            : Common::slugName(Common::strBy($title, 'page-' . time()));
+
+        $input['markdown'] = array_key_exists('markdown', $body)
+            ? (!empty($body['markdown']) ? 1 : 0)
+            : ($current && 0 === strpos((string) $current['text'], '<!--markdown-->') ? 1 : 0);
+        if (isset($input['text'])) {
+            // 核心会按 markdown=1 添加前缀，合并旧正文时先移除已有前缀
+            $input['text'] = preg_replace('/^<!--markdown-->/', '', $input['text'], 1);
+        }
+
+        // 未显式变更状态时保留发布/草稿形态，避免 PUT 标题却生成修订草稿
+        $input['do'] = $current && 'page' === $current['type'] ? 'publish' : 'save';
+        if (isset($body['status'])) {
+            $input['do'] = 'publish' === $body['status'] ? 'publish' : 'save';
+        }
+
+        if (null !== $cid) {
+            $input['cid'] = $cid;
+        }
+
+        $widget = null;
+        $this->sandbox(function () use (&$widget, $input) {
+            $widget = \Widget\Contents\Page\Edit::alloc(null, $input, function ($page) {
+                $page->prepare()->writePage();
+            });
+        });
+
+        if (!$widget || !$widget->cid) {
+            $this->fail(500, '页面写入失败');
+        }
+
+        return ['cid' => (int) $widget->cid];
+    }
+
+    private function deletePage(int $cid): array
+    {
+        $exists = $this->db->fetchObject($this->db->select('cid')
+            ->from('table.contents')
+            ->where('cid = ? AND (type = ? OR type = ?)', $cid, 'page', 'page_draft'));
+
+        if (!$exists) {
+            $this->fail(404, '页面不存在');
+        }
+
+        $this->sandbox(function () use ($cid) {
+            \Widget\Contents\Page\Edit::alloc(null, ['cid' => $cid])->deletePage();
+        });
+
+        $left = $this->db->fetchObject($this->db->select('cid')
+            ->from('table.contents')->where('cid = ?', $cid));
+
+        return ['cid' => $cid, 'deleted' => null === $left];
+    }
+
     // ---------------------------------------------------------------- comments
 
     private function comments(): array
@@ -525,6 +681,125 @@ class Api extends Base implements ActionInterface
         }
 
         return $row;
+    }
+
+    /** 回复评论（复用核心 replyComment，JSON body 注入 widget 参数） */
+    private function replyComment(int $coid): array
+    {
+        if ($coid <= 0) {
+            $this->fail(400, 'coid 参数缺失');
+        }
+
+        $body = $this->body();
+        if ('' === trim((string) ($body['text'] ?? ''))) {
+            $this->fail(400, 'text 不能为空');
+        }
+
+        $parent = $this->db->fetchObject($this->db->select('coid')
+            ->from('table.comments')->where('coid = ?', $coid));
+        if (!$parent) {
+            $this->fail(404, '父评论不存在');
+        }
+
+        // 机器客户端可以不发送 User-Agent，核心 Comments::insert 需要字符串
+        $_SERVER['HTTP_USER_AGENT'] ??= '';
+
+        $edit = CommentsEdit::alloc(null, array_merge(['coid' => $coid], $body));
+        $this->sandbox(function () use ($edit) {
+            $edit->replyComment();
+        });
+
+        $row = $this->db->fetchRow($this->db->select('coid', 'cid', 'author', 'text', 'parent', 'status')
+            ->from('table.comments')->where('parent = ?', $coid)
+            ->order('coid', Db::SORT_DESC)->limit(1));
+
+        if (!$row) {
+            $this->fail(500, '回复评论失败');
+        }
+
+        return $row;
+    }
+
+    /** 更新分类/标签（复用核心 updateCategory/updateTag） */
+    private function updateMeta(string $type): array
+    {
+        $body = $this->body();
+        $mid = (int) ($body['mid'] ?? $this->request->filter('int')->get('mid', 0));
+
+        if ($mid <= 0) {
+            $this->fail(400, 'mid 参数缺失');
+        }
+
+        $current = $this->db->fetchRow($this->db->select()
+            ->from('table.metas')->where('mid = ? AND type = ?', $mid, $type)->limit(1));
+        if (!$current) {
+            $this->fail(404, ucfirst($type) . ' 不存在');
+        }
+
+        // PUT 允许只提交部分字段；核心表单需要的其他值沿用当前记录
+        $input = array_merge([
+            'name' => $current['name'],
+            'slug' => $current['slug'],
+            'description' => $current['description'],
+            'parent' => $current['parent'],
+        ], $body, ['mid' => $mid]);
+
+        if ('' === trim((string) $input['name'])) {
+            $this->fail(400, 'name 不能为空');
+        }
+
+        // 显式清空 slug 时从名称重新生成；未提交 slug 则保留原值
+        if (array_key_exists('slug', $body) && '' === trim((string) $body['slug'])) {
+            $input['slug'] = Common::slugName(Common::strBy($input['name'], 'meta-' . time()));
+        }
+
+        // Form::getParams() 读取全局 Request，必须通过 callback 同时开启请求沙箱
+        $class = 'category' === $type ? CategoryEdit::class : TagEdit::class;
+        $errors = [];
+        $this->sandbox(function () use ($class, $type, $input, &$errors) {
+            $class::allocWithAlias(uniqid('meta-'), null, $input,
+                function ($edit) use ($type, &$errors) {
+                    $errors = $edit->form('update')->validate();
+                    if (!$errors) {
+                        $edit->{'update' . ucfirst($type)}();
+                    }
+                });
+        });
+
+        if ($errors) {
+            $this->fail(400, implode('；', $errors));
+        }
+
+        return $this->db->fetchRow($this->db->select('mid', 'name', 'slug', 'description', 'parent', 'count')
+            ->from('table.metas')->where('mid = ?', $mid));
+    }
+
+    /** 删除分类/标签（复用核心 deleteCategory/deleteTag，清理关联与子级） */
+    private function deleteMeta(string $type): array
+    {
+        $body = $this->body();
+        $mid = (int) ($body['mid'] ?? $this->request->filter('int')->get('mid', 0));
+
+        if ($mid <= 0) {
+            $this->fail(400, 'mid 参数缺失');
+        }
+
+        $exists = $this->db->fetchObject($this->db->select('mid')
+            ->from('table.metas')->where('mid = ? AND type = ?', $mid, $type));
+        if (!$exists) {
+            $this->fail(404, ucfirst($type) . ' 不存在');
+        }
+
+        $class = 'category' === $type ? CategoryEdit::class : TagEdit::class;
+        $edit = $class::allocWithAlias(uniqid('meta-'), null, ['mid' => $mid]);
+        $this->sandbox(function () use ($edit, $type) {
+            $edit->{'delete' . ucfirst($type)}();
+        });
+
+        $row = $this->db->fetchRow($this->db->select('mid')
+            ->from('table.metas')->where('mid = ?', $mid));
+
+        return ['mid' => $mid, 'deleted' => null === $row];
     }
 
     private function deleteComment(int $coid): array
