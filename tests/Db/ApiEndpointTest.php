@@ -1678,4 +1678,93 @@ PHP
         $this->assertSame(404, $status);
     }
 
+    // ------------------------------------------------------------ 新端点的 CLI 映射
+
+    public function testClientPageLifecycle(): void
+    {
+        $slug = self::uniqueSlug('cli-page');
+        list($exit, $stdout, $stderr) = self::runClient(array('page:create',
+            '--title=CLI 页面', '--text=CLI 页面正文', '--slug=' . $slug, '--status=save'));
+        $this->assertSame(0, $exit, $stderr);
+        $cid = (int) (json_decode($stdout, true)['cid'] ?? 0);
+        $this->assertGreaterThan(0, $cid);
+
+        list($exit, , $stderr) = self::runClient(array('page:update', (string) $cid,
+            '--title=CLI 已发布页面', '--status=publish'));
+        $this->assertSame(0, $exit, $stderr);
+
+        list($exit, $stdout) = self::runClient(array('page:get', (string) $cid));
+        $this->assertSame(0, $exit);
+        $page = json_decode($stdout, true);
+        $this->assertSame('CLI 已发布页面', $page['title']);
+        $this->assertSame('CLI 页面正文', $page['text']);
+        $this->assertSame('page', $page['type']);
+
+        list($exit, , $stderr) = self::runClient(array('page:update', (string) $cid,
+            '--title=CLI 部分更新页面'));
+        $this->assertSame(0, $exit, $stderr);
+        list(, $stdout) = self::runClient(array('page:get', (string) $cid));
+        $page = json_decode($stdout, true);
+        $this->assertSame('CLI 部分更新页面', $page['title']);
+        $this->assertSame('page', $page['type']);
+
+        list($exit, , $stderr) = self::runClient(array('page:delete', (string) $cid));
+        $this->assertSame(0, $exit, $stderr);
+    }
+
+    public function testClientCommentReplyAndEdit(): void
+    {
+        $parent = self::seedComment(self::$seededCid);
+        list($exit, $stdout, $stderr) = self::runClient(array('comment:reply',
+            (string) $parent, '--text=CLI 回复内容'));
+        $this->assertSame(0, $exit, $stderr);
+        $reply = json_decode($stdout, true);
+        $this->assertSame($parent, (int) $reply['parent']);
+        $this->assertSame('approved', $reply['status']);
+
+        list($exit, $stdout, $stderr) = self::runClient(array('comment:edit',
+            (string) $reply['coid'], '--author=CLI 编辑作者', '--mail=cli-edit@example.com',
+            '--url=https://example.com', '--text=CLI 编辑后的回复'));
+        $this->assertSame(0, $exit, $stderr);
+        $edited = json_decode($stdout, true);
+        $this->assertSame('CLI 编辑作者', $edited['author']);
+        $this->assertSame('CLI 编辑后的回复', $edited['text']);
+        $this->assertSame('cli-edit@example.com', $edited['mail']);
+    }
+
+    public function testClientMetaUpdateAndDelete(): void
+    {
+        $suffix = substr(bin2hex(random_bytes(4)), 0, 8);
+        list($exit, $stdout, $stderr) = self::runClient(array('category:create',
+            '--name=CLI分类' . $suffix, '--slug=cli-cat-' . $suffix));
+        $this->assertSame(0, $exit, $stderr);
+        $categoryMid = (int) (json_decode($stdout, true)['mid'] ?? 0);
+
+        list($exit, $stdout, $stderr) = self::runClient(array('category:update',
+            (string) $categoryMid, '--name=CLI新分类' . $suffix, '--description=CLI 分类描述'));
+        $this->assertSame(0, $exit, $stderr);
+        $category = json_decode($stdout, true);
+        $this->assertSame('CLI新分类' . $suffix, $category['name']);
+        $this->assertSame('CLI 分类描述', $category['description']);
+
+        list($exit, , $stderr) = self::runClient(array('category:delete', (string) $categoryMid));
+        $this->assertSame(0, $exit, $stderr);
+
+        list($exit, $stdout, $stderr) = self::runClient(array('tag:create',
+            '--name=CLI标签' . $suffix));
+        $this->assertSame(0, $exit, $stderr);
+        $tagMid = (int) (json_decode($stdout, true)['mid'] ?? 0);
+
+        list($exit, $stdout, $stderr) = self::runClient(array('tag:update',
+            (string) $tagMid, '--name=CLI新标签' . $suffix));
+        $this->assertSame(0, $exit, $stderr);
+        $this->assertSame('CLI新标签' . $suffix, json_decode($stdout, true)['name']);
+
+        list($exit, , $stderr) = self::runClient(array('tag:delete', (string) $tagMid));
+        $this->assertSame(0, $exit, $stderr);
+
+        $rows = Db::get()->fetchAll(Db::get()->select('mid')->from('table.metas')
+            ->where('mid = ? OR mid = ?', $categoryMid, $tagMid));
+        $this->assertSame(array(), $rows);
+    }
 }

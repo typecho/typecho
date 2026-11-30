@@ -17,12 +17,17 @@
  *                   [--categories=a,b] [--status=save|publish] [--markdown=1]
  *   post:update <cid> [同上字段]    更新 / 发布（--status=publish）
  *   post:delete <cid>
+ *   page:list | page:get <cid>
+ *   page:create --title=... [--text=|--file=] [--slug=] [--status=save|publish]
+ *   page:update <cid> [同上字段] | page:delete <cid>
  *   comment:list [--status=] [--page=]
  *   comment:update <coid> --status=approved|spam|waiting
- *   comment:delete <coid>
+ *   comment:edit <coid> [--author=] [--mail=] [--url=] [--text=|--file=]
+ *   comment:reply <coid> --text=... | comment:delete <coid>
  *   category:list | tag:list
  *   category:create --name=... [--slug=] [--description=] [--parent=]
- *   tag:create --name=...
+ *   category:update <mid> [同上字段] | category:delete <mid>
+ *   tag:create --name=... | tag:update <mid> --name=... | tag:delete <mid>
  *   media:upload <文件路径>
  *   verify                                  API 体检：逐项检测读写是否正常
  *   login                           交互式保存站点与令牌
@@ -107,13 +112,24 @@ Typecho 内容管理 CLI v1.0.0（Api 插件配套客户端）
               [--categories=a,b] [--status=save|publish|private] [--markdown=1]
   post:update <cid> [字段同 create]
   post:delete <cid>
+  page:list
+  page:get <cid>
+  page:create --title=... [--text=|--file=...] [--slug=] [--status=save|publish]
+  page:update <cid> [字段同 create]
+  page:delete <cid>
   comment:list [--status=waiting|approved|spam|all] [--page=]
   comment:update <coid> --status=approved|spam|waiting
+  comment:edit <coid> [--author=] [--mail=] [--url=] [--text=|--file=...]
+  comment:reply <coid> --text=...
   comment:delete <coid>
   category:list
   category:create --name=... [--slug=] [--description=] [--parent=]
+  category:update <mid> [字段同 create]
+  category:delete <mid>
   tag:list
   tag:create --name=...
+  tag:update <mid> --name=... [--slug=]
+  tag:delete <mid>
   media:upload <文件路径>
 
 账号:
@@ -510,7 +526,8 @@ function buildPostBody(array $flags, ?int $cid = null): array
     $body = array();
 
     foreach (array('title', 'text', 'name', 'slug', 'description', 'parent',
-        'visibility', 'password', 'created') as $field) {
+        'visibility', 'password', 'created', 'template', 'order', 'author', 'mail', 'url',
+        'allowComment', 'allowPing', 'allowFeed') as $field) {
         if (isset($flags[$field])) {
             $body[$field] = $flags[$field];
         }
@@ -628,6 +645,34 @@ switch ($command) {
         echo "已删除\n";
         break;
 
+    case 'page:list':
+    case 'pages':
+        emit(run($site, $token, 'GET', '?do=pages'), $format);
+        break;
+
+    case 'page:get':
+        emit(run($site, $token, 'GET', '?do=page&cid=' . requireArgs($args, 0)), $format);
+        break;
+
+    case 'page:create':
+        emit(run($site, $token, 'POST', '?do=page', buildPostBody($flags)), $format);
+        break;
+
+    case 'page:update':
+        emit(run($site, $token, 'PUT', '?do=page&cid=' . requireArgs($args, 0),
+            buildPostBody($flags, (int) $args[0])), $format);
+        break;
+
+    case 'page:publish':
+        emit(run($site, $token, 'PUT', '?do=page&cid=' . requireArgs($args, 0),
+            buildPostBody(array('status' => 'publish'), (int) $args[0])), $format);
+        break;
+
+    case 'page:delete':
+        run($site, $token, 'DELETE', '?do=page&cid=' . requireArgs($args, 0));
+        echo "已删除\n";
+        break;
+
     case 'comment:list':
     case 'comments':
         $query = '?do=comments';
@@ -654,6 +699,16 @@ switch ($command) {
             array('coid' => (int) $coid, 'status' => $status)), $format);
         break;
 
+    case 'comment:edit':
+        emit(run($site, $token, 'PUT', '?do=comment-edit&coid=' . requireArgs($args, 0),
+            buildPostBody($flags)), $format);
+        break;
+
+    case 'comment:reply':
+        emit(run($site, $token, 'POST', '?do=comment-reply&coid=' . requireArgs($args, 0),
+            buildPostBody($flags)), $format);
+        break;
+
     case 'comment:delete':
         run($site, $token, 'DELETE', '?do=comment&coid=' . requireArgs($args, 0));
         echo "已删除\n";
@@ -671,8 +726,28 @@ switch ($command) {
         emit(run($site, $token, 'POST', '?do=category', buildPostBody($flags)), $format);
         break;
 
+    case 'category:update':
+        emit(run($site, $token, 'PUT', '?do=category&mid=' . requireArgs($args, 0),
+            buildPostBody($flags)), $format);
+        break;
+
+    case 'category:delete':
+        run($site, $token, 'DELETE', '?do=category&mid=' . requireArgs($args, 0));
+        echo "已删除\n";
+        break;
+
     case 'tag:create':
         emit(run($site, $token, 'POST', '?do=tag', buildPostBody($flags)), $format);
+        break;
+
+    case 'tag:update':
+        emit(run($site, $token, 'PUT', '?do=tag&mid=' . requireArgs($args, 0),
+            buildPostBody($flags)), $format);
+        break;
+
+    case 'tag:delete':
+        run($site, $token, 'DELETE', '?do=tag&mid=' . requireArgs($args, 0));
+        echo "已删除\n";
         break;
 
     case 'media:upload':
