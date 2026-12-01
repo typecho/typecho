@@ -51,6 +51,8 @@ class GetText
 
     private ?string $pluralHeader = null;    // cache header field for plural forms
 
+    private ?PluralForms $pluralRules = null;  // parsed plural expression
+
     private int $total = 0;          // total string count
 
     private ?array $table_originals = null;  // table for original strings (offsets)
@@ -167,7 +169,7 @@ class GetText
             } else {
                 $result = $this->cache_translations[$key];
                 $list = explode(chr(0), $result);
-                return $list[$select] ?? '';
+                return $list[$select] ?? (($number != 1) ? $plural : $single);
             }
         } else {
             $num = $this->findString($key);
@@ -176,7 +178,7 @@ class GetText
             } else {
                 $result = $this->getTranslationString($num);
                 $list = explode(chr(0), $result);
-                return $list[$select] ?? '';
+                return $list[$select] ?? (($number != 1) ? $plural : $single);
             }
         }
     }
@@ -246,16 +248,16 @@ class GetText
         $this->table_translations = $this->readIntArray($this->total * 2);
 
         if ($this->enable_cache) {
-            $this->cache_translations = ['' => null];
-            /* read all strings in the cache */
+            $this->cache_translations = [];
+            /* read all strings, including the empty-msgid metadata header */
             for ($i = 0; $i < $this->total; $i++) {
-                if ($this->table_originals[$i * 2 + 1] > 0) {
-                    fseek($this->STREAM, $this->table_originals[$i * 2 + 2]);
-                    $original = fread($this->STREAM, $this->table_originals[$i * 2 + 1]);
-                    fseek($this->STREAM, $this->table_translations[$i * 2 + 2]);
-                    $translation = fread($this->STREAM, $this->table_translations[$i * 2 + 1]);
-                    $this->cache_translations[$original] = $translation;
-                }
+                fseek($this->STREAM, $this->table_originals[$i * 2 + 2]);
+                $length = $this->table_originals[$i * 2 + 1];
+                $original = $length > 0 ? fread($this->STREAM, $length) : '';
+                fseek($this->STREAM, $this->table_translations[$i * 2 + 2]);
+                $length = $this->table_translations[$i * 2 + 1];
+                $translation = $length > 0 ? fread($this->STREAM, $length) : '';
+                $this->cache_translations[$original] = $translation;
             }
         }
     }
@@ -360,19 +362,12 @@ class GetText
      */
     private function selectString(int $n): int
     {
-        $string = $this->getPluralForms();
-        $string = str_replace('nplurals', "\$total", $string);
-        $string = str_replace("n", $n, $string);
-        $string = str_replace('plural', "\$plural", $string);
-
-        $total = 0;
-        $plural = 0;
-
-        eval("$string");
-        if ($plural >= $total) {
-            $plural = $total - 1;
+        if (null === $this->pluralRules) {
+            $this->pluralRules = PluralForms::parse($this->getPluralForms())
+                ?: PluralForms::defaultRules();
         }
-        return $plural;
+
+        return $this->pluralRules->select($n);
     }
 
     /**
@@ -383,24 +378,28 @@ class GetText
      */
     private function getPluralForms(): string
     {
-        // lets assume message number 0 is header
-        // this is true, right?
         $this->loadTables();
 
         // cache header field for plural forms
         if (!is_string($this->pluralHeader)) {
             if ($this->enable_cache) {
-                $header = $this->cache_translations[""];
+                $header = $this->cache_translations[''] ?? null;
             } else {
-                $header = $this->getTranslationString(0);
+                $num = $this->findString('');
+                $header = $num < 0 ? null : $this->getTranslationString($num);
             }
-            
-            if (!is_null($header) && preg_match("/plural\-forms: ([^\n]*)\n/i", $header, $regs)) {
-                $expr = $regs[1];
-            } else {
-                $expr = "nplurals=2; plural=n == 1 ? 0 : 1;";
+
+            $expr = null;
+            if (is_string($header)) {
+                foreach (preg_split('/\r\n|\n|\r/', $header) as $line) {
+                    if (preg_match('/^Plural-Forms\s*:\s*(.*?)\s*$/i', $line, $regs)) {
+                        $expr = $regs[1];
+                        break;
+                    }
+                }
             }
-            $this->pluralHeader = $expr;
+
+            $this->pluralHeader = $expr ?? 'nplurals=2; plural=n == 1 ? 0 : 1;';
         }
         return $this->pluralHeader;
     }
