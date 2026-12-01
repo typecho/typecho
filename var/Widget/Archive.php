@@ -2067,7 +2067,7 @@ EOF;
     {
         /** 增加自定义搜索引擎接口 */
         //~ fix issue 40
-        $keywords = $this->request->filter('url', 'search')->get('keywords');
+        $keywords = $this->request->filter('search')->get('keywords');
         self::pluginHandle()->trigger($hasPushed)->call('search', $keywords, $this);
 
         if (!$hasPushed) {
