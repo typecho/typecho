@@ -62,6 +62,25 @@ final class GetTextMultiTest extends TestCase
         $this->assertSame('things', $multi->ngettext('thing', 'things', 0));
     }
 
+    public function testBrokenCatalogsFallThroughAndNeverOverwriteHits(): void
+    {
+        $missing = sys_get_temp_dir() . '/typecho-missing-' . bin2hex(random_bytes(6)) . '.mo';
+        $broken = tempnam(sys_get_temp_dir(), 'typecho-mo-broken-');
+        $this->files[] = $broken;
+        file_put_contents($broken, 'broken');
+        $valid = MoBuilder::write(['alpha' => 'A_ALPHA']);
+        $this->files[] = $valid;
+
+        $multi = new GetTextMulti($missing);
+        $multi->addFile($broken);
+        $multi->addFile($valid);
+        $this->assertSame('A_ALPHA', $multi->translate('alpha'));
+
+        $multi = new GetTextMulti($valid);
+        $multi->addFile($missing);
+        $this->assertSame('A_ALPHA', $multi->translate('alpha'));
+    }
+
     private function multi(array $maps, string $header = ''): GetTextMulti
     {
         $files = [];

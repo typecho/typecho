@@ -131,6 +131,119 @@ final class GetTextTest extends TestCase
         $this->assertSame(-1, $num);
     }
 
+    /**
+     * @dataProvider cacheModeProvider
+     */
+    public function testMissingCatalogFallsBackWithoutDiagnostics(bool $cache): void
+    {
+        $file = sys_get_temp_dir() . '/typecho-missing-' . bin2hex(random_bytes(6)) . '.mo';
+        $errors = [];
+        set_error_handler(function (int $errno, string $message) use (&$errors): bool {
+            $errors[] = $message;
+            return true;
+        });
+
+        try {
+            $getText = new GetText($file, $cache);
+            $this->assertNotSame(0, $getText->error);
+            $this->assertSame('source', $getText->translate('source', $num));
+            $this->assertSame(-1, $num);
+            $this->assertSame('sources', $getText->ngettext('source', 'sources', 0, $num));
+            $this->assertSame(-1, $num);
+            unset($getText);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $errors);
+    }
+
+    /**
+     * @dataProvider malformedCatalogProvider
+     */
+    public function testMalformedCatalogsFallBackWithoutDiagnostics(string $contents, bool $cache): void
+    {
+        $file = tempnam(sys_get_temp_dir(), 'typecho-mo-bad-');
+        $this->files[] = $file;
+        file_put_contents($file, $contents);
+        $errors = [];
+        set_error_handler(function (int $errno, string $message) use (&$errors): bool {
+            $errors[] = $message;
+            return true;
+        });
+
+        try {
+            $getText = new GetText($file, $cache);
+            $this->assertSame('alpha', $getText->translate('alpha', $num));
+            $this->assertSame(-1, $num);
+            $this->assertSame('source', $getText->ngettext('source', 'sources', 1, $num));
+            $this->assertSame(-1, $num);
+            $this->assertNotSame(0, $getText->error);
+            unset($getText);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $errors);
+    }
+
+    public static function malformedCatalogProvider(): array
+    {
+        $valid = MoBuilder::build(['alpha' => 'A_ALPHA']);
+        $badOriginalOffset = substr_replace($valid, pack('V', PHP_INT_MAX), 12, 4);
+        $badTranslationOffset = substr_replace($valid, pack('V', PHP_INT_MAX), 16, 4);
+        $hugeCount = substr_replace($valid, pack('V', PHP_INT_MAX), 8, 4);
+        $hugeString = substr_replace($valid, pack('V', PHP_INT_MAX), 28, 4);
+        $contents = [
+            'empty' => '',
+            'bad magic' => 'not an mo file',
+            'partial magic' => "\xde",
+            'truncated fixed header' => pack('V', 0x950412de) . pack('V', 0),
+            'truncated tables' => substr($valid, 0, 32),
+            'original table beyond EOF' => $badOriginalOffset,
+            'translation table beyond EOF' => $badTranslationOffset,
+            'excessive entry count' => $hugeCount,
+            'original string beyond EOF' => $hugeString,
+            'truncated string data' => substr($valid, 0, -2),
+        ];
+        $cases = [];
+
+        foreach ($contents as $name => $value) {
+            foreach ([true, false] as $cache) {
+                $cases[$name . ', cache=' . ($cache ? 'on' : 'off')] = [$value, $cache];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @dataProvider cacheModeProvider
+     */
+    public function testValidBigEndianAndEmptyCatalogs(bool $cache): void
+    {
+        $bigEndian = MoBuilder::write(['alpha' => 'A_ALPHA'], '', true);
+        $empty = MoBuilder::write([]);
+        $headerOnly = MoBuilder::write([], "Content-Type: text/plain; charset=UTF-8\n");
+        $this->files[] = $bigEndian;
+        $this->files[] = $empty;
+        $this->files[] = $headerOnly;
+
+        $getText = new GetText($bigEndian, $cache);
+        $this->assertSame(0, $getText->error);
+        $this->assertSame('A_ALPHA', $getText->translate('alpha', $num));
+
+        $getText = new GetText($empty, $cache);
+        $this->assertSame(0, $getText->error);
+        $this->assertSame('missing', $getText->translate('missing', $num));
+        $this->assertSame(-1, $num);
+
+        $getText = new GetText($headerOnly, $cache);
+        $this->assertSame(0, $getText->error);
+        $this->assertSame('missing', $getText->translate('missing', $num));
+        $this->assertSame(-1, $num);
+    }
+
     public static function cacheModeProvider(): array
     {
         return [[true], [false]];
