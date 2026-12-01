@@ -107,6 +107,30 @@ final class GetTextTest extends TestCase
         $this->assertSame('items', $getText->ngettext('item', 'items', 2, $num));
     }
 
+    /**
+     * @dataProvider cacheModeProvider
+     */
+    public function testLookupStatusIsAssignedOnHitsAndMisses(bool $cache): void
+    {
+        $getText = $this->getText([
+            'alpha' => 'A_ALPHA',
+            'item' . chr(0) . 'items' => 'ONE' . chr(0) . 'MANY',
+        ], '', $cache);
+
+        $num = 99;
+        $this->assertSame('A_ALPHA', $getText->translate('alpha', $num));
+        $this->assertGreaterThanOrEqual(0, $num);
+
+        $this->assertSame('missing', $getText->translate('missing', $num));
+        $this->assertSame(-1, $num);
+
+        $this->assertSame('MANY', $getText->ngettext('item', 'items', 2, $num));
+        $this->assertGreaterThanOrEqual(0, $num);
+
+        $this->assertSame('things', $getText->ngettext('thing', 'things', 2, $num));
+        $this->assertSame(-1, $num);
+    }
+
     public static function cacheModeProvider(): array
     {
         return [[true], [false]];
