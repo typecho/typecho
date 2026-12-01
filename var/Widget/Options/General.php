@@ -35,7 +35,29 @@ class General extends Options implements ActionInterface
     public function checkLang(string $lang): bool
     {
         $langs = self::getLangs();
-        return isset($langs[$lang]);
+        return self::isValidLang($lang) && isset($langs[$lang]);
+    }
+
+    /**
+     * Validate a core language identifier against the installed catalogs.
+     *
+     * @param string $lang language identifier, not a file path
+     * @param string|null $dir optional language directory for isolated callers
+     */
+    public static function isValidLang(string $lang, ?string $dir = null): bool
+    {
+        if ('zh_CN' === $lang) {
+            return true;
+        }
+
+        if ('' === $lang || $lang !== basename($lang)
+            || !preg_match('/^[A-Za-z0-9]+(?:[_@-][A-Za-z0-9]+)*$/D', $lang)) {
+            return false;
+        }
+
+        $dir = $dir ?? (defined('__TYPECHO_LANG_DIR__')
+            ? __TYPECHO_LANG_DIR__ : __TYPECHO_ROOT_DIR__ . '/usr/langs');
+        return is_file($dir . '/' . $lang . '.mo');
     }
 
     /**
@@ -214,8 +236,10 @@ class General extends Options implements ActionInterface
 
         if (count($langs) > 1) {
             $lang = new Form\Element\Select('lang', $langs, $this->options->lang, _t('语言'));
-            $form->addInput($lang->addRule([$this, 'checkLang'], _t('所选择的语言包不存在')));
+        } else {
+            $lang = new Form\Element\Hidden('lang', null, 'zh_CN');
         }
+        $form->addInput($lang->addRule([$this, 'checkLang'], _t('所选择的语言包不存在')));
 
         /** 时区 */
         $timezoneList = [

@@ -30,21 +30,28 @@ if (!file_exists(dirname(__FILE__) . '/config.inc.php')) {
  */
 function install_get_lang(): string
 {
-    $serverLang = \Typecho\Request::getInstance()->getServer('TYPECHO_LANG');
+    $request = \Typecho\Request::getInstance();
+    $serverLang = $request->getServer('TYPECHO_LANG');
 
     if (!empty($serverLang)) {
-        return $serverLang;
-    } else {
-        $lang = 'zh_CN';
-        $request = \Typecho\Request::getInstance();
+        return is_string($serverLang) && \Widget\Options\General::isValidLang($serverLang)
+            ? $serverLang : 'zh_CN';
+    }
 
-        if ($request->is('lang')) {
-            $lang = $request->get('lang');
-            \Typecho\Cookie::set('lang', $lang);
+    $lang = 'zh_CN';
+    if ($request->is('lang')) {
+        $requestLang = $request->get('lang');
+        if (!is_string($requestLang) || !\Widget\Options\General::isValidLang($requestLang)) {
+            return 'zh_CN';
         }
 
-        return \Typecho\Cookie::get('lang', $lang);
+        $lang = $requestLang;
+        \Typecho\Cookie::set('lang', $lang);
     }
+
+    $cookieLang = \Typecho\Cookie::get('lang', $lang);
+    return is_string($cookieLang) && \Widget\Options\General::isValidLang($cookieLang)
+        ? $cookieLang : $lang;
 }
 
 /**

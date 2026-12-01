@@ -66,7 +66,7 @@ class I18n
     public static function ngettext(string $single, string $plural, int $number): string
     {
         self::init();
-        return self::$loaded ? self::$loaded->ngettext($single, $plural, $number) : ($number > 1 ? $plural : $single);
+        return self::$loaded ? self::$loaded->ngettext($single, $plural, $number) : ($number != 1 ? $plural : $single);
     }
 
     /**
@@ -139,7 +139,10 @@ class I18n
      */
     public static function addLang(string $lang)
     {
-        self::$loaded->addFile($lang);
+        self::init();
+        if (self::$loaded && is_file($lang) && is_readable($lang)) {
+            self::$loaded->addFile($lang);
+        }
     }
 
     /**

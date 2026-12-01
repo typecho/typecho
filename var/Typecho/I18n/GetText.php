@@ -51,6 +51,8 @@ class GetText
 
     private ?string $pluralHeader = null;    // cache header field for plural forms
 
+    private ?PluralForms $pluralRules = null;  // parsed plural expression
+
     private int $total = 0;          // total string count
 
     private ?array $table_originals = null;  // table for original strings (offsets)
@@ -58,6 +60,12 @@ class GetText
     private ?array $table_translations = null;  // table for translated strings (offsets)
 
     private ?array $cache_translations = null;  // original -> translation mapping
+
+    private ?array $cache_indexes = null;       // original -> original table index
+
+    private ?int $fileSize = null;
+
+    private bool $tablesLoaded = false;
 
 
     /* Methods */
@@ -69,34 +77,46 @@ class GetText
      */
     public function __construct(string $file, bool $enable_cache = true)
     {
-        // If there isn't a StreamReader, turn on short circuit mode.
-        if (!file_exists($file)) {
-            $this->short_circuit = true;
+        $this->enable_cache = $enable_cache;
+
+        if (!is_file($file) || !is_readable($file)) {
+            $this->fail();
             return;
         }
 
-        // Caching can be turned off
-        $this->enable_cache = $enable_cache;
         $this->STREAM = @fopen($file, 'rb');
+        $this->fileSize = filesize($file);
 
-        $unpacked = unpack('c', $this->read(4));
-        $magic = array_shift($unpacked);
+        if (!is_resource($this->STREAM) || false === $this->fileSize) {
+            $this->fail();
+            return;
+        }
 
-        if (-34 == $magic) {
+        $magic = $this->read(4);
+        if ("\xde\x12\x04\x95" === $magic) {
             $this->BYTE_ORDER = 0;
-        } elseif (-107 == $magic) {
+        } elseif ("\x95\x04\x12\xde" === $magic) {
             $this->BYTE_ORDER = 1;
         } else {
-            $this->error = 1; // not MO file
+            $this->fail();
             return;
         }
 
-        // FIXME: Do we care about revision? We should.
+        // Keep accepting revisions like the original reader did.
         $revision = $this->readInt();
+        $total = $this->readInt();
+        $originals = $this->readInt();
+        $translations = $this->readInt();
 
-        $this->total = $this->readInt();
-        $this->originals = $this->readInt();
-        $this->translations = $this->readInt();
+        if (null === $revision || null === $total || null === $originals || null === $translations
+            || !$this->validTable($total, $originals) || !$this->validTable($total, $translations)) {
+            $this->fail();
+            return;
+        }
+
+        $this->total = $total;
+        $this->originals = $originals;
+        $this->translations = $translations;
     }
 
     /**
@@ -109,14 +129,16 @@ class GetText
      */
     public function translate($string, ?int &$num): string
     {
-        if ($this->short_circuit) {
+        $num = -1;
+
+        if ($this->short_circuit || !$this->loadTables()) {
             return $string;
         }
-        $this->loadTables();
 
         if ($this->enable_cache) {
             // Caching enabled, get translated string from cache
             if (array_key_exists($string, $this->cache_translations)) {
+                $num = $this->cache_indexes[$string];
                 return $this->cache_translations[$string];
             } else {
                 return $string;
@@ -127,7 +149,13 @@ class GetText
             if ($num == -1) {
                 return $string;
             } else {
-                return $this->getTranslationString($num);
+                $translated = $this->getTranslationString($num);
+                if (null === $translated) {
+                    $num = -1;
+                    return $string;
+                }
+
+                return $translated;
             }
         }
     }
@@ -144,41 +172,41 @@ class GetText
      */
     public function ngettext($single, $plural, $number, ?int &$num): string
     {
+        $num = -1;
         $number = intval($number);
+        $fallback = $number != 1 ? $plural : $single;
 
-        if ($this->short_circuit) {
-            if ($number != 1) {
-                return $plural;
-            } else {
-                return $single;
-            }
+        if ($this->short_circuit || !$this->loadTables()) {
+            return $fallback;
         }
-
-        // find out the appropriate form
-        $select = $this->selectString($number);
 
         // this should contains all strings separated by NULLs
         $key = $single . chr(0) . $plural;
 
-
         if ($this->enable_cache) {
             if (!array_key_exists($key, $this->cache_translations)) {
-                return ($number != 1) ? $plural : $single;
-            } else {
-                $result = $this->cache_translations[$key];
-                $list = explode(chr(0), $result);
-                return $list[$select] ?? '';
+                return $fallback;
             }
+
+            $num = $this->cache_indexes[$key];
+            $result = $this->cache_translations[$key];
         } else {
             $num = $this->findString($key);
             if ($num == -1) {
-                return ($number != 1) ? $plural : $single;
-            } else {
-                $result = $this->getTranslationString($num);
-                $list = explode(chr(0), $result);
-                return $list[$select] ?? '';
+                return $fallback;
             }
+
+            $result = $this->getTranslationString($num);
         }
+
+        if (!is_string($result)) {
+            $num = -1;
+            return $fallback;
+        }
+
+        $select = $this->selectString($number);
+        $list = explode(chr(0), $result);
+        return $list[$select] ?? $fallback;
     }
 
     /**
@@ -189,37 +217,64 @@ class GetText
      */
     public function __destruct()
     {
-        fclose($this->STREAM);
+        if (is_resource($this->STREAM)) {
+            fclose($this->STREAM);
+        }
+    }
+
+    /** Put the catalog into source-text fallback mode. */
+    private function fail(): void
+    {
+        $this->error = 1;
+        $this->short_circuit = true;
+    }
+
+    /** A table contains eight bytes per entry and must fit inside the file. */
+    private function validTable(int $count, int $offset): bool
+    {
+        if ($count < 0 || $offset < 0 || null === $this->fileSize || $offset > $this->fileSize) {
+            return false;
+        }
+
+        return $count <= intdiv($this->fileSize - $offset, 8);
     }
 
     /**
-     * read
+     * read an exact number of bytes
      *
-     * @param mixed $count
+     * @param int $count
      * @access private
      * @return false|string
      */
-    private function read($count)
+    private function read(int $count)
     {
-        $count = abs($count);
-
-        if ($count > 0) {
-            return fread($this->STREAM, $count);
+        if ($count < 0 || !is_resource($this->STREAM)) {
+            return false;
         }
 
-        return false;
+        if (0 === $count) {
+            return '';
+        }
+
+        $data = fread($this->STREAM, $count);
+        return is_string($data) && strlen($data) === $count ? $data : false;
     }
 
     /**
      * Reads a 32bit Integer from the Stream
      *
      * @access private
-     * @return Integer from the Stream
+     * @return int|null
      */
-    private function readInt(): int
+    private function readInt(): ?int
     {
-        $end = unpack($this->BYTE_ORDER == 0 ? 'V' : 'N', $this->read(4));
-        return array_shift($end);
+        $data = $this->read(4);
+        if (false === $data) {
+            return null;
+        }
+
+        $end = unpack($this->BYTE_ORDER == 0 ? 'V' : 'N', $data);
+        return is_array($end) && count($end) === 1 ? (int) array_shift($end) : null;
     }
 
     /**
@@ -229,35 +284,57 @@ class GetText
      *
      * @access private
      */
-    private function loadTables()
+    private function loadTables(): bool
     {
-        if (
-            is_array($this->cache_translations) &&
-            is_array($this->table_originals) &&
-            is_array($this->table_translations)
-        ) {
-            return;
+        if ($this->short_circuit) {
+            return false;
         }
 
-        /* get original and translations tables */
-        fseek($this->STREAM, $this->originals);
-        $this->table_originals = $this->readIntArray($this->total * 2);
-        fseek($this->STREAM, $this->translations);
-        $this->table_translations = $this->readIntArray($this->total * 2);
+        if ($this->tablesLoaded) {
+            return true;
+        }
+        $this->tablesLoaded = true;
+
+        if (null === $this->originals || null === $this->translations
+            || 0 !== fseek($this->STREAM, $this->originals)) {
+            $this->fail();
+            return false;
+        }
+        $originals = $this->readIntArray($this->total * 2);
+
+        if (null === $originals || 0 !== fseek($this->STREAM, $this->translations)) {
+            $this->fail();
+            return false;
+        }
+        $translations = $this->readIntArray($this->total * 2);
+
+        if (null === $translations) {
+            $this->fail();
+            return false;
+        }
+
+        $this->table_originals = $originals;
+        $this->table_translations = $translations;
 
         if ($this->enable_cache) {
-            $this->cache_translations = ['' => null];
-            /* read all strings in the cache */
+            $this->cache_translations = [];
+            $this->cache_indexes = [];
+            /* read all strings, including the empty-msgid metadata header */
             for ($i = 0; $i < $this->total; $i++) {
-                if ($this->table_originals[$i * 2 + 1] > 0) {
-                    fseek($this->STREAM, $this->table_originals[$i * 2 + 2]);
-                    $original = fread($this->STREAM, $this->table_originals[$i * 2 + 1]);
-                    fseek($this->STREAM, $this->table_translations[$i * 2 + 2]);
-                    $translation = fread($this->STREAM, $this->table_translations[$i * 2 + 1]);
-                    $this->cache_translations[$original] = $translation;
+                $original = $this->readString($originals, $i);
+                $translation = $this->readString($translations, $i);
+
+                if (null === $original || null === $translation) {
+                    $this->fail();
+                    return false;
                 }
+
+                $this->cache_translations[$original] = $translation;
+                $this->cache_indexes[$original] = $i;
             }
         }
+
+        return true;
     }
 
     /**
@@ -266,9 +343,19 @@ class GetText
      * @param int $count How many elements should be read
      * @return array of Integers
      */
-    private function readIntArray(int $count): array
+    private function readIntArray(int $count): ?array
     {
-        return unpack(($this->BYTE_ORDER == 0 ? 'V' : 'N') . $count, $this->read(4 * $count));
+        if (0 === $count) {
+            return [];
+        }
+
+        $data = $this->read(4 * $count);
+        if (false === $data) {
+            return null;
+        }
+
+        $result = unpack(($this->BYTE_ORDER == 0 ? 'V' : 'N') . $count, $data);
+        return is_array($result) && count($result) === $count ? $result : null;
     }
 
     /**
@@ -276,42 +363,37 @@ class GetText
      *
      * @access private
      * @param string $string
-     * @param int $start (internally used in recursive function)
-     * @param int $end (internally used in recursive function)
      * @return int string number (offset in originals table)
      */
-    private function findString(string $string, int $start = -1, int $end = -1): int
+    private function findString(string $string): int
     {
-        if (($start == -1) or ($end == -1)) {
-            // findString is called with only one parameter, set start end end
-            $start = 0;
-            $end = $this->total;
+        if ($this->short_circuit || $this->total < 1) {
+            return -1;
         }
-        if (abs($start - $end) <= 1) {
-            // We're done, now we either found the string, or it doesn't exist
-            $txt = $this->getOriginalString($start);
-            if ($string == $txt) {
-                return $start;
-            } else {
+
+        $start = 0;
+        $end = $this->total - 1;
+
+        while ($start <= $end) {
+            $half = intdiv($start + $end, 2);
+            $txt = $this->getOriginalString($half);
+            if (null === $txt) {
                 return -1;
             }
-        } elseif ($start > $end) {
-            // start > end -> turn around and start over
-            return $this->findString($string, $end, $start);
-        } else {
-            // Divide table in two parts
-            $half = (int)(($start + $end) / 2);
-            $cmp = strcmp($string, $this->getOriginalString($half));
-            if ($cmp == 0) {
-                // string is exactly in the middle => return it
+
+            $cmp = strcmp($string, $txt);
+            if (0 === $cmp) {
                 return $half;
-            } elseif ($cmp < 0) {
-                // The string is in the upper half
-                return $this->findString($string, $start, $half);
-            } else { // The string is in the lower half
-                return $this->findString($string, $half, $end);
+            }
+
+            if ($cmp < 0) {
+                $end = $half - 1;
+            } else {
+                $start = $half + 1;
             }
         }
+
+        return -1;
     }
 
     /**
@@ -319,18 +401,11 @@ class GetText
      *
      * @access private
      * @param int $num Offset number of original string
-     * @return string Requested string if found, otherwise ''
+     * @return string|null Requested string, or null on invalid input
      */
-    private function getOriginalString(int $num): string
+    private function getOriginalString(int $num): ?string
     {
-        $length = $this->table_originals[$num * 2 + 1];
-        $offset = $this->table_originals[$num * 2 + 2];
-        if (!$length) {
-            return '';
-        }
-        fseek($this->STREAM, $offset);
-        $data = fread($this->STREAM, $length);
-        return (string)$data;
+        return $this->readString($this->table_originals ?? [], $num);
     }
 
     /**
@@ -338,18 +413,42 @@ class GetText
      *
      * @access private
      * @param int $num Offset number of original string
-     * @return string Requested string if found, otherwise ''
+     * @return string|null Requested string, or null on invalid input
      */
-    private function getTranslationString(int $num): string
+    private function getTranslationString(int $num): ?string
     {
-        $length = $this->table_translations[$num * 2 + 1];
-        $offset = $this->table_translations[$num * 2 + 2];
-        if (!$length) {
+        return $this->readString($this->table_translations ?? [], $num);
+    }
+
+    /** Read one table entry after validating its offset and length. */
+    private function readString(array $table, int $num): ?string
+    {
+        $length = $table[$num * 2 + 1] ?? null;
+        $offset = $table[$num * 2 + 2] ?? null;
+
+        if (!is_int($length) || !is_int($offset) || $length < 0 || $offset < 0
+            || null === $this->fileSize || $offset > $this->fileSize
+            || $length > $this->fileSize - $offset) {
+            $this->fail();
+            return null;
+        }
+
+        if (0 === $length) {
             return '';
         }
-        fseek($this->STREAM, $offset);
-        $data = fread($this->STREAM, $length);
-        return (string)$data;
+
+        if (0 !== fseek($this->STREAM, $offset)) {
+            $this->fail();
+            return null;
+        }
+
+        $data = $this->read($length);
+        if (false === $data) {
+            $this->fail();
+            return null;
+        }
+
+        return $data;
     }
 
     /**
@@ -360,19 +459,12 @@ class GetText
      */
     private function selectString(int $n): int
     {
-        $string = $this->getPluralForms();
-        $string = str_replace('nplurals', "\$total", $string);
-        $string = str_replace("n", $n, $string);
-        $string = str_replace('plural', "\$plural", $string);
-
-        $total = 0;
-        $plural = 0;
-
-        eval("$string");
-        if ($plural >= $total) {
-            $plural = $total - 1;
+        if (null === $this->pluralRules) {
+            $this->pluralRules = PluralForms::parse($this->getPluralForms())
+                ?: PluralForms::defaultRules();
         }
-        return $plural;
+
+        return $this->pluralRules->select($n);
     }
 
     /**
@@ -383,24 +475,30 @@ class GetText
      */
     private function getPluralForms(): string
     {
-        // lets assume message number 0 is header
-        // this is true, right?
-        $this->loadTables();
+        if (!$this->loadTables()) {
+            return 'nplurals=2; plural=n == 1 ? 0 : 1;';
+        }
 
         // cache header field for plural forms
         if (!is_string($this->pluralHeader)) {
             if ($this->enable_cache) {
-                $header = $this->cache_translations[""];
+                $header = $this->cache_translations[''] ?? null;
             } else {
-                $header = $this->getTranslationString(0);
+                $num = $this->findString('');
+                $header = $num < 0 ? null : $this->getTranslationString($num);
             }
-            
-            if (!is_null($header) && preg_match("/plural\-forms: ([^\n]*)\n/i", $header, $regs)) {
-                $expr = $regs[1];
-            } else {
-                $expr = "nplurals=2; plural=n == 1 ? 0 : 1;";
+
+            $expr = null;
+            if (is_string($header)) {
+                foreach (preg_split('/\r\n|\n|\r/', $header) as $line) {
+                    if (preg_match('/^Plural-Forms\s*:\s*(.*?)\s*$/i', $line, $regs)) {
+                        $expr = $regs[1];
+                        break;
+                    }
+                }
             }
-            $this->pluralHeader = $expr;
+
+            $this->pluralHeader = $expr ?? 'nplurals=2; plural=n == 1 ? 0 : 1;';
         }
         return $this->pluralHeader;
     }
