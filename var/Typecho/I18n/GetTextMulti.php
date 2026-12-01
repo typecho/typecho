@@ -54,9 +54,9 @@ class GetTextMulti
     public function translate(string $string): string
     {
         foreach ($this->handlers as $handle) {
-            $string = $handle->translate($string, $count);
-            if (- 1 != $count) {
-                break;
+            $translated = $handle->translate($string, $count);
+            if (-1 !== $count) {
+                return $translated;
             }
         }
 
@@ -74,16 +74,14 @@ class GetTextMulti
      */
     public function ngettext(string $single, string $plural, int $number): string
     {
-        $count = - 1;
-
         foreach ($this->handlers as $handler) {
-            $string = $handler->ngettext($single, $plural, $number, $count);
-            if (- 1 != $count) {
-                break;
+            $translated = $handler->ngettext($single, $plural, $number, $count);
+            if (-1 !== $count) {
+                return $translated;
             }
         }
 
-        return $string;
+        return $number != 1 ? $plural : $single;
     }
 
     /**

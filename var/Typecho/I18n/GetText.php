@@ -61,6 +61,8 @@ class GetText
 
     private ?array $cache_translations = null;  // original -> translation mapping
 
+    private ?array $cache_indexes = null;       // original -> original table index
+
 
     /* Methods */
     /**
@@ -111,6 +113,8 @@ class GetText
      */
     public function translate($string, ?int &$num): string
     {
+        $num = -1;
+
         if ($this->short_circuit) {
             return $string;
         }
@@ -119,6 +123,7 @@ class GetText
         if ($this->enable_cache) {
             // Caching enabled, get translated string from cache
             if (array_key_exists($string, $this->cache_translations)) {
+                $num = $this->cache_indexes[$string];
                 return $this->cache_translations[$string];
             } else {
                 return $string;
@@ -146,6 +151,7 @@ class GetText
      */
     public function ngettext($single, $plural, $number, ?int &$num): string
     {
+        $num = -1;
         $number = intval($number);
 
         if ($this->short_circuit) {
@@ -167,6 +173,7 @@ class GetText
             if (!array_key_exists($key, $this->cache_translations)) {
                 return ($number != 1) ? $plural : $single;
             } else {
+                $num = $this->cache_indexes[$key];
                 $result = $this->cache_translations[$key];
                 $list = explode(chr(0), $result);
                 return $list[$select] ?? (($number != 1) ? $plural : $single);
@@ -249,6 +256,7 @@ class GetText
 
         if ($this->enable_cache) {
             $this->cache_translations = [];
+            $this->cache_indexes = [];
             /* read all strings, including the empty-msgid metadata header */
             for ($i = 0; $i < $this->total; $i++) {
                 fseek($this->STREAM, $this->table_originals[$i * 2 + 2]);
@@ -258,6 +266,7 @@ class GetText
                 $length = $this->table_translations[$i * 2 + 1];
                 $translation = $length > 0 ? fread($this->STREAM, $length) : '';
                 $this->cache_translations[$original] = $translation;
+                $this->cache_indexes[$original] = $i;
             }
         }
     }
