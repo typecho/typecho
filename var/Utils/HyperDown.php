@@ -1432,7 +1432,7 @@ class HyperDown
         }
         $str = implode("\n", $lines);
 
-        return preg_match("/^\s*$/", $str) ? '' : '<blockquote>' . $this->parse($str, true, $start) . '</blockquote>';
+        return preg_match("/^\s*$/", $str) ? '' : '<blockquote>' . $this->parse($str, false, $start) . '</blockquote>';
     }
 
     /**
